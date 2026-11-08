@@ -158,6 +158,26 @@ it('submits and reports processed text after seeking, retaining original highlig
   expect(wordMessages().at(-1).detail.wordIndex).toBe(5);
 });
 
+it('removes quotes with no saved rules after seeking, mapping native timestamps across removed quote-only words', async () => {
+  const { request, worker, genId, ctx } = await play({
+    paragraphText: 'Skip this. “  🙶Don’t🙷 say «hello» ” again.',
+  });
+  expect(request.text).toBe('  Dont say hello  again.');
+  worker.emit({ type: 'words', genId, events: [
+    { kind: 'word_start', word: 'Dont', word_index: 0, start_time: 0 },
+    { kind: 'word_start', word: 'say', word_index: 1, start_time: 0.2 },
+    { kind: 'word_start', word: 'hello', word_index: 2, start_time: 0.4 },
+    { kind: 'word_start', word: 'again', word_index: 3, start_time: 0.6 },
+  ] });
+  worker.emit({ type: 'chunk', genId, data: new Float32Array(24000) });
+  await vi.advanceTimersByTimeAsync(25);
+  for (const [time, wordIndex, word] of [[10.1, 3, 'Dont'], [10.3, 4, 'say'], [10.5, 5, 'hello'], [10.7, 7, 'again']]) {
+    ctx.currentTime = time;
+    await vi.advanceTimersByTimeAsync(25);
+    expect(wordMessages().at(-1).detail).toEqual({ paragraphIndex: 2, wordIndex, word });
+  }
+});
+
 it('skips fully removed paragraphs without sending blank text to WASM or recording a submission', async () => {
   const textRules = [
     { name: 'Remove', pattern: '[\\s\\S]+', replacement: '', flags: 'g', enabled: true },

@@ -4,6 +4,45 @@ import { DEFAULT_TEXT_RULES, loadTextRules, preprocessText, textRuleError } from
 const rule = (pattern, replacement, flags = 'g') => ({ name: 'Test', enabled: true, pattern, replacement, flags });
 
 describe('speech text rules', () => {
+  it('removes every Unicode 17 quotation mark and ornament, plus legacy backticks, retaining UTF-16 origins', () => {
+    // Explicit fixture independent of the implementation's Unicode property escape.
+    const quotes = '\u0022\u0027\u00ab\u00bb\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f' +
+      '\u2039\u203a\u2e42\u300c\u300d\u300e\u300f\u301d\u301e\u301f\ufe41\ufe42\ufe43\ufe44' +
+      '\uff02\uff07\uff62\uff63\u275b\u275c\u275d\u275e\u275f\u2760\u276e\u276f' +
+      '\u{1f676}\u{1f677}\u{1f678}`';
+    expect([...quotes]).toHaveLength(42);
+    for (const quote of quotes) {
+      const result = preprocessText(`${quote}🌍café${quote} next`, []);
+      const n = quote.length;
+      expect(result).toEqual({
+        text: '🌍café next',
+        sourceOffsets: [n, n + 1, n + 2, n + 3, n + 4, n + 5,
+          2 * n + 6, 2 * n + 7, 2 * n + 8, 2 * n + 9, 2 * n + 10],
+      });
+    }
+    expect(preprocessText(quotes, [])).toEqual({ text: '', sourceOffsets: [] });
+    expect(preprocessText('', [])).toEqual({ text: '', sourceOffsets: [] });
+  });
+
+  it('strips apostrophes inside words and quote variants without erasing meaningful lookalikes', () => {
+    expect(preprocessText('“\ufe00don’t”\ufe01 l\'été ＂yes＂', []).text).toBe('dont lété yes');
+    const text = '5′ 10″ 2‴ x⁗ ʹ ʺ ʻokina ʼ ʽ ˮ ´ e\u0301 ― — ⟨x⟩ ⸂text⸃ א׳ א״ ߴߵ 🌍 ✈️';
+    expect(preprocessText(text, [])).toEqual({
+      text, sourceOffsets: Array.from({ length: text.length }, (_, index) => index),
+    });
+  });
+
+  it('composes quote removal with reordered captures, generated literals and unmapped insertions', () => {
+    const result = preprocessText('“Ada” «Bo»', [
+      rule('“(Ada)” «(Bo)»', '❝$2❞ "$1"'),
+      rule('^', '“Note” '),
+    ]);
+    expect(result).toEqual({
+      text: 'Note Bo Ada',
+      sourceOffsets: [null, null, null, null, null, 7, 8, 0, 1, 2, 3],
+    });
+  });
+
   it('cleans typography without expanding language-specific words or removing content', () => {
     const result = preprocessText('A\u00a0co\u00adoperative.\n\tDr. Müller paid €3.14 [12].', DEFAULT_TEXT_RULES);
     expect(result.text).toBe('A cooperative. Dr. Müller paid €3.14 [12].');

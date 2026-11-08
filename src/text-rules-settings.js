@@ -15,7 +15,7 @@ export async function renderTextRulesSettings(container) {
   form.className = 'text-rules';
   const description = document.createElement('p');
   description.className = 'settings-field-desc';
-  description.textContent = 'Rules run top to bottom on each paragraph before speech. They apply to all sites and languages; the page itself stays unchanged.';
+  description.textContent = 'Rules run top to bottom on each paragraph before speech, followed by automatic quotation-mark removal. They apply to all sites and languages; the page itself stays unchanged.';
   const scrollHint = document.createElement('p');
   scrollHint.className = 'text-rules-scroll-hint settings-field-desc';
   scrollHint.textContent = 'Scroll the table sideways to see replacements and actions.';
@@ -43,7 +43,7 @@ export async function renderTextRulesSettings(container) {
   scroller.append(table);
   const empty = document.createElement('p');
   empty.className = 'settings-field-desc';
-  empty.textContent = 'No rules. Text will be sent unchanged. Add a rule to start preprocessing.';
+  empty.textContent = 'No rules. Automatic quotation-mark removal still applies. Add a rule for more preprocessing.';
   const status = document.createElement('p');
   status.className = 'text-rules-status';
   status.setAttribute('role', 'status');

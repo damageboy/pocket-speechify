@@ -6,6 +6,20 @@ export const DEFAULT_TEXT_RULES = [
   { name: 'Collapse whitespace', pattern: '\\s+', flags: 'g', replacement: ' ', enabled: true },
 ];
 
+// Unicode 17 PropList.txt: all 30 Quotation_Mark characters, including CJK,
+// vertical, halfwidth and fullwidth forms. UnicodeData.txt adds 11 quotation
+// ornaments (including supplementary-plane U+1F676–8). Also accept legacy
+// backtick quotes, and consume a quote's optional standardized variation selector.
+// Do not strip primes, accents, modifier letters, or editorial brackets merely
+// because they resemble quotes: those can carry pronunciation or meaning.
+// https://www.unicode.org/Public/17.0.0/ucd/PropList.txt
+// https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt
+const REMOVE_QUOTATION_MARKS = {
+  name: 'Remove quotation marks',
+  pattern: '[\\p{Quotation_Mark}`\\u275b-\\u2760\\u276e\\u276f\\u{1f676}-\\u{1f678}][\\ufe00-\\ufe02]?',
+  flags: 'gu', replacement: '', enabled: true,
+};
+
 function isRule(rule) {
   return rule && ['name', 'pattern', 'flags', 'replacement'].every(key => typeof rule[key] === 'string') &&
     typeof rule.enabled === 'boolean';
@@ -26,7 +40,7 @@ export function textRuleError(rule) {
 export async function loadTextRules(storage = chrome.storage.local) {
   const stored = await storage.get(TEXT_RULES_KEY);
   const rules = stored[TEXT_RULES_KEY];
-  // An empty saved list means no rules, not "restore defaults".
+  // An empty saved list means no custom rules, not "restore defaults".
   return (Array.isArray(rules) ? rules.filter(isRule) : DEFAULT_TEXT_RULES).map(rule => ({ ...rule }));
 }
 
@@ -37,7 +51,10 @@ export function preprocessText(input, rules) {
   let text = input;
   let sourceOffsets = Array.from({ length: input.length }, (_, index) => index);
 
-  for (const rule of rules) {
+  // Always finish with built-in speech cleanup, even for an empty saved list
+  // or when a custom replacement introduces quotes. Use the same mapping path
+  // so later built-in passes can compose without losing original page offsets.
+  for (const rule of [...rules, REMOVE_QUOTATION_MARKS]) {
     if (!rule.enabled || textRuleError(rule)) continue;
     const regex = new RegExp(rule.pattern, rule.flags.includes('g') ? rule.flags + 'd' : rule.flags + 'gd');
     const parts = [];
