@@ -20,8 +20,9 @@ import {
 	hasBundledVoiceAvatar,
 } from "../src/voices.js";
 
-const MODEL_REV = "4e1e0a3e611c51c0b4ed8174fc10f32a54644303";
-const VOICE_REV = "4e1e0a3e611c51c0b4ed8174fc10f32a54644303";
+const MODEL_REV = "1e08e6a23401048648a9fdcfde2f89348215c2a7";
+const TOKENIZER_REV = "4e1e0a3e611c51c0b4ed8174fc10f32a54644303";
+const VOICE_REV = "a7056f505a4a8ca72d8b5fb1440071d6f1a35739";
 
 describe("language catalog", () => {
 	it("uses English as the fallback language", () => {
@@ -50,7 +51,7 @@ describe("language catalog", () => {
 			`https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/${MODEL_REV}/languages/german/model.safetensors`,
 		);
 		expect(decodeURIComponent(getTokenizerCacheKey("german"))).toBe(
-			`https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/${MODEL_REV}/languages/german/tokenizer.json`,
+			`https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/${TOKENIZER_REV}/languages/german/tokenizer.json`,
 		);
 		expect(decodeURIComponent(getVoiceCacheKey("german", "juergen"))).toBe(
 			`https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/${VOICE_REV}/languages/german/embeddings/juergen.safetensors`,
@@ -62,7 +63,7 @@ describe("language catalog", () => {
 			`/resolve/${MODEL_REV}/languages/german/model.safetensors`,
 		);
 		expect(getTokenizerUrl("german")).toContain(
-			`/resolve/${MODEL_REV}/languages/german/tokenizer.json`,
+			`/resolve/${TOKENIZER_REV}/languages/german/tokenizer.json`,
 		);
 		expect(getVoiceUrl("german", "juergen")).toContain(
 			`/resolve/${VOICE_REV}/languages/german/embeddings/juergen.safetensors`,

@@ -281,9 +281,13 @@ it('uses the speed of each scheduled chunk rather than the newest speed', async 
   expect(wordMessages().at(-1).detail.word).toBe('elephant');
 });
 
-it('does not enable unsupported timestamp APIs for audio-only models', async () => {
-  const { worker } = await play({ language: 'german', voiceId: 'juergen' });
-  expect(worker.sent.find(m => m.type === 'load-model').timestamps).toBe(false);
+it.each([
+  ['german', 'juergen'],
+  ['french_24l', 'estelle'],
+  ['english_2m_refl_2026-10', 'alba'],
+])('enables native timestamps for newly supported model %s', async (language, voiceId) => {
+  const { worker } = await play({ language, voiceId });
+  expect(worker.sent.find(m => m.type === 'load-model').timestamps).toBe(true);
 });
 
 it('supersedes ownership and rejects old-tab and old-generation controls', async () => {

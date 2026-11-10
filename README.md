@@ -140,7 +140,7 @@ The worker uses `start_stream_with_timestamps()` and `next_batch()` for models w
 
 Text rules run before submission to pocket-tts, retaining source offsets through replacements. Lexical indices and spelling are matched against the processed text, then mapped to original page words. Captures retain their original positions; literal replacement words highlight the first matched page word, and zero-width insertions have no page highlight. There is no automatic language-specific abbreviation/number expansion. Native boundaries are approximate (about 80 ms); ambiguous or unspoken words remain unhighlighted.
 
-All six English variants plus Dutch, German, Portuguese, and Spanish **24-layer** models currently support timestamps. Other catalog models retain audio playback without word highlighting. The duration/progress display still estimates unread audio; those estimates do not drive highlighting.
+All 27 models in the Pocket TTS 4.0.1 catalog have timestamp heads, including the standard multilingual models and the new audio-only checkpoint variants. These variants still support word timestamps; “audio-only” describes the upstream checkpoint. Timestamp accuracy varies by checkpoint, and the release does not claim a new audio-accuracy evaluation. Models without timestamp heads in a source-override catalog retain audio playback without word highlighting. The duration/progress display still estimates unread audio; those estimates do not drive highlighting.
 
 ---
 
@@ -166,9 +166,11 @@ pre-commit install
 
 #### Prebuilt WASM and source overrides
 
-By default `build-wasm.sh` downloads `pocket-tts-v3.3.0-wasm-web.tar.gz` from the republished public [v3.3.0 release](https://github.com/damageboy/pocket-tts/releases/tag/v3.3.0), built from [commit 1e0500d](https://github.com/damageboy/pocket-tts/commit/1e0500de641338ba2c87f609ff47f7a10006f60f). It verifies the pinned SHA-256 checksum and catalog schema before installing `pocket_tts.js`, `pocket_tts_bg.wasm`, and `models.json` together. This is a release asset, not an expiring Actions artifact; no authentication is required. Download, checksum, or catalog validation failures stop the build before replacing the installed files rather than silently switching source versions.
+By default `build-wasm.sh` downloads `pocket-tts-v4.0.1-wasm-web.tar.gz` from the public [v4.0.1 release](https://github.com/damageboy/pocket-tts/releases/tag/v4.0.1), built from [commit 527bbdc](https://github.com/damageboy/pocket-tts/commit/527bbdc3b7b48d0529a63fe4a972675eeec7d544). It verifies the pinned SHA-256 checksum and catalog schema before installing `pocket_tts.js`, `pocket_tts_bg.wasm`, and `models.json` together. This is a release asset, not an expiring Actions artifact; no authentication is required. Download, checksum, or catalog validation failures stop the build before replacing the installed files rather than silently switching source versions.
 
-The catalog is generated upstream from pocket-tts's model definitions, original YAML configs, and voice metadata. The extension consumes its model choices, default voices, and pinned Hugging Face URLs without maintaining another model list. It currently supplies 18 models and 27 voices; the default English model uses the September 2026 weights and JSON tokenizer. The extension does not fetch a changing catalog at runtime, so offline use and engine/config compatibility are preserved.
+The catalog is generated upstream from pocket-tts's model definitions, original YAML configs, and voice metadata. The extension consumes its model choices, default voices, and pinned Hugging Face URLs without maintaining another model list. It currently supplies 27 models and 27 voices; the default English model uses the September 2026 weights and JSON tokenizer. The extension does not fetch a changing catalog at runtime, so offline use and engine/config compatibility are preserved.
+
+Version 4.0.1 adds `english_2026-10`, `english_2026-09_2`, `english_drifting_26-09`, and the 18M, 7M, and 2M `refl` variants. Their matching model, tokenizer, and voice pins come from the release catalog.
 
 **Catalog packaging:** every release installation takes the catalog from the same archive as the engine. Future package upgrades therefore bring their matching model list automatically. Do not edit the generated snapshot by hand.
 
@@ -180,8 +182,8 @@ Source builds remain available with Bun, Rust, and wasm-pack. They generate the 
 # Build from a local checkout instead of cloning. The checkout is read-only.
 POCKET_TTS_DIR=~/projects/pocket-tts npm run build:wasm
 
-# Build the exact source revision used by the republished v3.3.0 release.
-POCKET_TTS_REF=1e0500de641338ba2c87f609ff47f7a10006f60f npm run build:wasm
+# Build the exact source revision used by the v4.0.1 release.
+POCKET_TTS_REF=527bbdc3b7b48d0529a63fe4a972675eeec7d544 npm run build:wasm
 ```
 
 `POCKET_TTS_REPO` remains supported as a backwards-compatible alias for `POCKET_TTS_DIR`. The local repo is **never modified** — only read from. The temp staging directory for WASM artifacts is still created and cleaned up as usual.
