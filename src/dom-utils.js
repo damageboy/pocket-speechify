@@ -117,8 +117,7 @@ function locate(segments, offset, isEnd) {
 }
 
 /** Map [startOffset, endOffset) in readText(element).text to a DOM Range, or null. */
-export function createRangeFromOffsets(element, startOffset, endOffset) {
-  const { segments } = readText(element);
+export function createRangeFromOffsets(element, startOffset, endOffset, segments = readText(element).segments) {
   const start = locate(segments, startOffset, false);
   const end = locate(segments, endOffset, true);
   if (!start || !end) return null;

@@ -597,7 +597,7 @@ export default defineContentScript({
 				highlights = initHighlights(state, paragraphs, contentSource.geometry);
 			}
 			if (autoShow && !hoverController) {
-				hoverController = initHoverPlayer(shadow, state, paragraphs, actions, contentSource.geometry);
+				hoverController = initHoverPlayer(shadow, state, paragraphs, actions, contentSource.paragraphAt ?? contentSource.geometry?.paragraphAt);
 			}
 			if (autoShow && !scrollNavInitialized) {
 				initScrollNav(state, paragraphs, contentSource.geometry);

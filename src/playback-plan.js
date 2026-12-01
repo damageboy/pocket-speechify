@@ -6,7 +6,7 @@ export function findParagraphIndex(paragraphs, target) {
 	if (!target) return -1;
 	return paragraphs.findIndex(paragraph => paragraph === target ||
 		(paragraph.text === target.text && (target.identity
-			? paragraph.identity === target.identity
+			? paragraph.identity === target.identity && (!target.element || paragraph.startOffset === target.startOffset)
 			: target.element && paragraph.element === target.element &&
 				paragraph.startOffset === target.startOffset)));
 }
@@ -17,12 +17,14 @@ export function createPlaybackPlan({
 	playbackMode = PLAYBACK_MODE_CONTINUOUS,
 }) {
 	if (playbackMode === PLAYBACK_MODE_SINGLE) {
+		// One tweet may contain several paragraphs. Keep them available for
+		// seeking, but begin speech at the paragraph the user selected.
+		const selected = paragraphs[fromParagraph];
+		const group = selected?.identity ? paragraphs.filter(p => p.identity === selected.identity) : paragraphs.slice(fromParagraph, fromParagraph + 1);
 		return {
 			playbackMode,
-			ttsParagraphs: paragraphs[fromParagraph]
-				? [paragraphs[fromParagraph]]
-				: [],
-			ttsStartParagraph: 0,
+			ttsParagraphs: group,
+			ttsStartParagraph: Math.max(0, group.indexOf(selected)),
 			sourceParagraphs: paragraphs,
 		};
 	}
@@ -45,5 +47,5 @@ export function toGlobalParagraphIndex(playbackPlan, ttsParagraphIndex) {
 
 export function canMoveToParagraph(playbackPlan, targetParagraphIndex) {
 	if (playbackPlan.playbackMode !== PLAYBACK_MODE_SINGLE) return true;
-	return targetParagraphIndex === toGlobalParagraphIndex(playbackPlan, 0);
+	return findParagraphIndex(playbackPlan.ttsParagraphs, playbackPlan.sourceParagraphs[targetParagraphIndex]) !== -1;
 }

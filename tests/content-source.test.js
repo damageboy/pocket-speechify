@@ -3,6 +3,8 @@ import {
 	createContentSource,
 	extractContent,
 } from "../src/content-extractor.js";
+import { createRangeFromOffsets } from "../src/dom-utils.js";
+import { canMoveToParagraph, createPlaybackPlan, toGlobalParagraphIndex } from "../src/playback-plan.js";
 
 function makeVisible(el) {
 	Object.defineProperty(el, "offsetParent", {
@@ -202,6 +204,26 @@ describe("createContentSource", () => {
 			"This is the tweet body. It should be read.",
 		);
 		expect(paragraphs[0].sentences).toHaveLength(2);
+		source.destroy();
+	});
+
+	it("reads from a newline-delimited paragraph through the end of its tweet", () => {
+		const tweet = appendTweet(document.body, "");
+		tweet.innerHTML = "<span>Opening.\n  Repeat.\n\nFollow <a>this link</a>.\nRepeat.  </span>";
+		appendTweet(document.body, "Next tweet.");
+		const source = createContentSource(new URL("https://x.com/home"), document);
+		const paragraphs = source.getParagraphs();
+		const plan = createPlaybackPlan({ paragraphs, fromParagraph: 1, playbackMode: source.metadata.playbackMode });
+		expect(plan.ttsParagraphs.slice(plan.ttsStartParagraph).map(p => p.text)).toEqual([
+			"Repeat.", "Follow this link.", "Repeat.",
+		]);
+		const link = paragraphs[2].words[2];
+		expect(createRangeFromOffsets(tweet, link.startOffset, link.endOffset).toString()).toBe("link.");
+		tweet.replaceWith(tweet.cloneNode(true));
+		source.refresh();
+		expect(toGlobalParagraphIndex(plan, plan.ttsParagraphs.length - 1)).toBe(3);
+		expect(canMoveToParagraph(plan, 0)).toBe(true);
+		expect(canMoveToParagraph(plan, 4)).toBe(false);
 		source.destroy();
 	});
 
