@@ -1,11 +1,15 @@
 import { buildParagraph, replaceParagraphs } from "../content-paragraphs.js";
-import { createRangeFromOffsets, isContentMutation, readText } from "../dom-utils.js";
+import { createRangeFromOffsets, isContentMutation, isVisibleElement, readText } from "../dom-utils.js";
 
 const TWITTER_HOSTS = new Set([
 	"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com",
 ]);
 const TWEET_SELECTOR = 'article[data-testid="tweet"]';
 const TWEET_TEXT_SELECTOR = `${TWEET_SELECTOR} [data-testid="tweetText"][lang]`;
+const ARTICLE_VIEW = '[data-testid="twitterArticleReadView"]';
+const ARTICLE_BODY = `[data-article-part="body"], ${ARTICLE_VIEW} :is([data-testid="twitterArticleRichTextView"], [data-testid="longformRichTextComponent"])`;
+const ARTICLE_TITLE = '[data-article-part="title"], [data-testid="twitter-article-title"]';
+const ARTICLE_BLOCK = '[data-block="true"], p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, pre:not([data-block="true"] pre)';
 const REFRESH_DELAY_MS = 100;
 
 export function matchesTwitterUrl(url) {
@@ -24,7 +28,9 @@ export function createTwitterContentSource(doc = document) {
 
 	function refresh({ notifyOnChange = true } = {}) {
 		const previous = paragraphs.slice();
-		replaceParagraphs(paragraphs, extractTwitterParagraphs(doc));
+		const article = extractArticleParagraphs(doc);
+		metadata.playbackMode = article.length ? "continuous" : "single";
+		replaceParagraphs(paragraphs, article.length ? article : extractTwitterParagraphs(doc));
 		const changed = previous.length !== paragraphs.length ||
 			previous.some((paragraph, index) => paragraph !== paragraphs[index]);
 		metadata.hasPlayableContent = paragraphs.length > 0;
@@ -39,7 +45,7 @@ export function createTwitterContentSource(doc = document) {
 	refresh({ notifyOnChange: false });
 	if (typeof MutationObserver !== "undefined" && doc.body) {
 		observer = new MutationObserver(mutations => {
-			if (!mutations.some(mutation => isContentMutation(mutation, TWEET_SELECTOR))) return;
+			if (!mutations.some(mutation => isContentMutation(mutation, `${TWEET_SELECTOR}, ${ARTICLE_BODY}, ${ARTICLE_TITLE}`))) return;
 			if (refreshTimer !== null) return;
 			refreshTimer = setTimeout(() => {
 				refreshTimer = null;
@@ -48,7 +54,7 @@ export function createTwitterContentSource(doc = document) {
 		});
 		observer.observe(doc.body, {
 			childList: true, subtree: true, characterData: true, attributes: true,
-			attributeFilter: ["style", "class", "hidden", "aria-hidden", "lang", "data-testid"],
+			attributeFilter: ["style", "class", "hidden", "aria-hidden", "lang", "data-testid", "data-article-part"],
 		});
 	}
 
@@ -56,7 +62,8 @@ export function createTwitterContentSource(doc = document) {
 		site: "twitter", metadata,
 		getParagraphs() { return paragraphs; },
 		paragraphAt(x, y) {
-			const element = doc.elementFromPoint(x, y)?.closest(TWEET_TEXT_SELECTOR);
+			const selector = metadata.playbackMode === "continuous" ? `${ARTICLE_TITLE}, ${ARTICLE_BLOCK}` : TWEET_TEXT_SELECTOR;
+			const element = doc.elementFromPoint(x, y)?.closest(selector);
 			if (!element) return null;
 			const first = paragraphs.findIndex(p => p.element === element);
 			if (first < 0) return null;
@@ -80,6 +87,25 @@ export function createTwitterContentSource(doc = document) {
 			listeners.clear();
 		},
 	};
+}
+
+function extractArticleParagraphs(doc) {
+	for (const body of doc.querySelectorAll(ARTICLE_BODY)) {
+		if (!isVisibleElement(body)) continue;
+		const view = body.closest(ARTICLE_VIEW) ?? body.parentElement;
+		const paragraphs = [];
+		for (const element of [view.querySelector(ARTICLE_TITLE), ...body.querySelectorAll(ARTICLE_BLOCK)]) {
+			if (!element) continue;
+			const { text, segments } = readText(element);
+			const paragraph = buildParagraph(element, text, "twitter");
+			if (paragraph) {
+				paragraph.textNodes = segments.map(segment => segment.node);
+				paragraphs.push(paragraph);
+			}
+		}
+		return paragraphs;
+	}
+	return [];
 }
 
 function extractTwitterParagraphs(doc) {

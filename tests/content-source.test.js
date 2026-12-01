@@ -207,6 +207,36 @@ describe("createContentSource", () => {
 		source.destroy();
 	});
 
+	it.each([
+		`<h1 data-article-part="title">Article title</h1><div data-article-part="body">
+			<p>First <a>link</a>.</p><ol><li>Last point.</li></ol></div>`,
+		`<div data-testid="twitterArticleReadView"><h1 data-testid="twitter-article-title">Article title</h1>
+			<div data-testid="twitterArticleRichTextView"><div data-block="true"><span>First <a>link</a>.</span></div>
+			<ol><li data-block="true">Last point.</li></ol></div></div>`,
+	])("reads only the expanded X article, then restores single-tweet playback (layout %#)", async markup => {
+		appendTweet(document.body, "Feed teaser.");
+		appendTweet(document.body, "Reply.");
+		const source = createContentSource(new URL("https://x.com/user/status/123"), document);
+		const texts = () => source.getParagraphs().map(p => p.text);
+		const view = document.createElement("section");
+		view.innerHTML = `${markup}<p>Author bio.</p>`;
+		try {
+			expect(texts()).toEqual(["Feed teaser.", "Reply."]);
+			document.body.append(view);
+			await vi.advanceTimersByTimeAsync(120);
+			expect(texts()).toEqual(["Article title", "First link.", "Last point."]);
+			expect(source.metadata.playbackMode).toBe("continuous");
+			vi.spyOn(document, "elementFromPoint").mockReturnValue(view.querySelector("a"));
+			expect(source.paragraphAt(10, 10)?.index).toBe(1);
+			view.hidden = true;
+			await vi.advanceTimersByTimeAsync(120);
+			expect(texts()).toEqual(["Feed teaser.", "Reply."]);
+			expect(source.metadata.playbackMode).toBe("single");
+		} finally {
+			source.destroy();
+		}
+	});
+
 	it("reads from a newline-delimited paragraph through the end of its tweet", () => {
 		const tweet = appendTweet(document.body, "");
 		tweet.innerHTML = "<span>Opening.\n  Repeat.\n\nFollow <a>this link</a>.\nRepeat.  </span>";
