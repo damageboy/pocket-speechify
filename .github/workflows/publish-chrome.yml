@@ -1,0 +1,81 @@
+name: Publish to Chrome Web Store
+run-name: Submit ${{ inputs.tag }} to Chrome Web Store
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub Release tag (e.g. v1.2.3)
+        required: true
+        type: string
+
+concurrency:
+  group: chrome-web-store
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    environment: chrome-web-store
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify the release ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){1,3}$ ]] || { echo 'Expected a numeric release tag, e.g. v1.2.3'; exit 1; }
+          gh release view "$TAG" --json isDraft,isPrerelease | jq -e '(.isDraft or .isPrerelease) | not' > /dev/null
+          gh release download "$TAG" --pattern "pocket-speechify-${TAG#v}.zip" --output "$RUNNER_TEMP/extension.zip"
+          unzip -p "$RUNNER_TEMP/extension.zip" manifest.json | jq -e --arg v "${TAG#v}" '.version == $v' > /dev/null || { echo 'Release tag does not match the packaged manifest'; exit 1; }
+
+      - name: Authenticate as the Web Store service account
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+
+      - name: Upload and submit for review
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+          ITEM_ID: ${{ vars.CWS_EXTENSION_ID }}
+        run: |
+          set -euo pipefail
+          api=https://chromewebstore.googleapis.com
+          item="v2/publishers/${PUBLISHER_ID:?}/items/${ITEM_ID:?}"
+          request() { curl --silent --show-error --fail-with-body -H "Authorization: Bearer $TOKEN" "$@"; }
+          status() { request "$api/$item:fetchStatus"; }
+          # Chrome treats omitted version components as zeros (1.10 == 1.10.0).
+          status | jq -e --arg v "${TAG#v}" '
+            def parts: (split(".") | map(tonumber)) + [0,0,0,0] | .[:4];
+            .publishedItemRevisionStatus.distributionChannels |
+            length > 0 and all(.[]; (.crxVersion | parts) < ($v | parts))' > /dev/null || { echo 'Could not verify the release is newer than the live version'; exit 1; }
+
+          request -X POST -H 'Content-Type: application/zip' -T "$RUNNER_TEMP/extension.zip" "$api/upload/$item:upload" > "$RUNNER_TEMP/upload.json" || { cat "$RUNNER_TEMP/upload.json"; exit 1; }
+          state=$(jq -er .uploadState "$RUNNER_TEMP/upload.json")
+          for ((i=0; i<30; i++)); do
+            [[ $state == IN_PROGRESS ]] || break
+            sleep 5
+            state=$(status | jq -er .lastAsyncUploadState)
+          done
+          [[ $state == SUCCEEDED ]] || { echo "Not submitting: upload state $state"; exit 1; }
+
+          request -X POST -H 'Content-Type: application/json' -d '{"publishType":"DEFAULT_PUBLISH","blockOnWarnings":true}' "$api/$item:publish" > "$RUNNER_TEMP/submission.json" || { cat "$RUNNER_TEMP/submission.json"; exit 1; }
+          state=$(jq -er .state "$RUNNER_TEMP/submission.json")
+          echo "Chrome Web Store returned **$state** for **$TAG**." >> "$GITHUB_STEP_SUMMARY"
+          case "$state" in PENDING_REVIEW|PUBLISHED|PUBLISHED_TO_TESTERS) ;; *) echo "Unexpected submission state: $state"; exit 1;; esac

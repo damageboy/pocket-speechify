@@ -192,6 +192,8 @@ POCKET_TTS_REF=527bbdc3b7b48d0529a63fe4a972675eeec7d544 npm run build:wasm
 
 Every push to `master` runs the build workflow and uploads a build artifact. CI downloads and verifies the public pinned WASM release before packaging; neither Rust nor a download token is required. Tagged pushes (`v*`) additionally create a GitHub Release with `.zip` and `.crx` attachments.
 
+Chrome Web Store updates are manual: choose **Actions → Publish to Chrome Web Store** and enter an existing release tag. See the [Google setup and publishing instructions](docs/chrome-web-store.md) before the first submission.
+
 ---
 
 ## Credits
