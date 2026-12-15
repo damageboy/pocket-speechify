@@ -55,12 +55,6 @@ export default defineBackground(() => {
   }
 
   const lastLoggedBucket = new Map();
-  // Last known top-frame URL per tab. A fragment-only change keeps the document
-  // and its playback: Google Docs rewrites #heading=… as the cursor moves, and
-  // Chrome reports that as a loading tab. Change URLs are only visible where
-  // the extension has host access (Google Docs).
-  const tabUrls = new Map();
-  const withoutFragment = url => url.split('#')[0];
 
   function setKeepAwake(active) {
     try {
@@ -152,16 +146,22 @@ export default defineBackground(() => {
         return true;
       }
       console.log('[SW] From content script:', msg.type, msg);
-      if (sender.frameId === 0 && sender.url) tabUrls.set(sender.tab.id, sender.url);
       // TTS control messages: forward to offscreen document
       if (msg.type.startsWith('tts-')) {
-        forwarding = forwarding.then(() => handleTTSFromContent(msg, sender.tab.id));
+        forwarding = forwarding.then(() => handleTTSFromContent(msg, sender.tab.id, sender.documentId));
       }
       return;
     }
 
     // --- Messages FROM offscreen document (source: 'offscreen') ---
     if (msg.source === 'offscreen') {
+      if (msg.type === 'tts-bind-document') {
+        // An in-flight play must not bind to a replacement in the same tab.
+        const { source, documentId, ...payload } = msg;
+        chrome.tabs.sendMessage(msg.tabId, payload, { documentId })
+          .then(sendResponse, () => sendResponse(false));
+        return true;
+      }
       if (msg.type === 'tts-keep-awake') {
         // Offscreen has already checked playback ownership. No worker-local
         // ownership state to lose when Chrome suspends/restarts this worker.
@@ -196,9 +196,9 @@ export default defineBackground(() => {
     // Ignore messages from self or other extension contexts
   });
 
-  async function handleTTSFromContent(msg, tabId) {
+  async function handleTTSFromContent(msg, tabId, documentId) {
     try {
-      const payload = { ...msg, source: 'service-worker', tabId };
+      const payload = { ...msg, source: 'service-worker', tabId, documentId };
       if (msg.type === 'tts-play-paragraph') {
         // Offscreen documents only expose runtime. Read fresh rules here so
         // settings changes also reach paragraphs from already-open tabs.
@@ -219,7 +219,7 @@ export default defineBackground(() => {
     } catch (err) {
       console.error('[SW] handleTTSFromContent error:', err);
       await cancelOffscreenPlayback({
-        type: 'tts-cancel', tabId, sessionId: msg.sessionId, genId: msg.genId,
+        type: 'tts-cancel', tabId, documentId, sessionId: msg.sessionId, genId: msg.genId,
       }).catch(error => console.warn('[SW] Failed playback cleanup:', error));
       if (msg.type === 'tts-play-paragraph') {
         chrome.tabs.sendMessage(tabId, {
@@ -255,27 +255,15 @@ export default defineBackground(() => {
     chrome.tabs.sendMessage(msg.tabId, payload).catch(() => {});
   }
 
-  // Tab close, reload, navigation, or discard: unload messaging from the
-  // content script is unreliable, so the service worker owns this signal.
+  // A loading tab can still be the same document (pushState, Docs headings).
+  // The document port handles navigation. Keep tab teardown as a fallback.
   chrome.tabs.onRemoved.addListener((tabId) => {
-    tabUrls.delete(tabId);
     console.log('[SW] Tab removed:', tabId);
     cancelTabPlayback(tabId);
   });
 
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    const previousUrl = tabUrls.get(tabId);
-    if (changeInfo.url) tabUrls.set(tabId, changeInfo.url);
-    if (changeInfo.status !== 'loading' && !changeInfo.discarded) return;
-    // Reloads report no URL; same-document fragment updates report the URL,
-    // possibly unchanged when Docs re-sets the same #heading.
-    if (!changeInfo.discarded && changeInfo.url && previousUrl &&
-        withoutFragment(changeInfo.url) === withoutFragment(previousUrl)) {
-      console.log('[SW] Tab fragment changed, keeping playback:', tabId);
-      return;
-    }
-    console.log('[SW] Tab navigating or discarded:', tabId);
-    cancelTabPlayback(tabId);
+    if (changeInfo.discarded) cancelTabPlayback(tabId);
   });
 
   // Toolbar button click: toggle pill player visibility on the active tab

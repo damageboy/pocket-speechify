@@ -64,7 +64,9 @@ Then load `.output/chrome-mv3/` as an unpacked extension. After updating the WAS
 4. On first use for a model, its weights and tokenizer download automatically; larger 24-layer models require more download space and memory
 5. Voices download on first selection and are cached with the model/tokenizer assets via the Cache API. An upstream asset revision triggers a fresh download rather than reusing incompatible cached bytes
 
-Page content refreshes as the DOM changes. Playback keeps its original queue through insertions; editing, removing, or reordering remaining queued text stops playback rather than highlighting unrelated text. Start again to read the updated content. Starting playback in another tab supersedes the previous tab.
+Page content refreshes as the DOM changes. Playback keeps its original queue through insertions; editing, removing, or reordering remaining queued text stops playback rather than highlighting unrelated text. Start again to read the updated content.
+
+Only one tab reads aloud at a time. If you press Play in several tabs, the latest request takes over when its text is ready. A slow page cannot interrupt a newer request. Opening another PDF in the same viewer stops the old one without starting the new one. **Settings → Debug → Clear Cache** stops playback across all tabs before clearing downloaded assets.
 
 ### Text preprocessing
 

@@ -69,11 +69,15 @@ export function createGoogleDocsContentSource(doc = document, _url, {
 	const geometry = createGoogleDocsGeometry(paragraphs, doc);
 	let cursorOffset = 0;
 	let refreshTimer = null;
+	let nextRefresh = 0;
+	let appliedRefresh = 0;
 	let destroyed = false;
 
 	async function refresh({ notifyOnChange = true } = {}) {
+		const revision = ++nextRefresh;
 		const result = await requestDocument();
-		if (destroyed || !result || typeof result.text !== "string") return paragraphs;
+		if (destroyed || revision < appliedRefresh || typeof result?.text !== "string") return paragraphs;
+		appliedRefresh = revision;
 		cursorOffset = result.selection?.[0]?.start ?? cursorOffset;
 		const previous = paragraphs.slice();
 		replaceParagraphs(paragraphs, parseGoogleDocsText(result.text, result.inlineObjects));

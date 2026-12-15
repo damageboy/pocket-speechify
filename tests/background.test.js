@@ -197,36 +197,42 @@ it('returns asynchronous forwarding failures to the original identity', async ()
   expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(1, expect.objectContaining({ sessionId: 'A', genId: 2, fatal: true }));
 });
 
-it('cancels the owning tab playback when that tab is closed, navigated, or discarded', async () => {
+it('cancels the owning tab playback when that tab is closed or discarded', async () => {
   tabRemoved(1);
   await vi.waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(
     { type: 'tts-cancel-tab', tabId: 1, source: 'service-worker' }));
-  chrome.runtime.sendMessage.mockClear();
-  tabUpdated(2, { status: 'loading' });
-  await vi.waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(
-    { type: 'tts-cancel-tab', tabId: 2, source: 'service-worker' }));
   chrome.runtime.sendMessage.mockClear();
   tabUpdated(3, { discarded: true });
   await vi.waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(
     { type: 'tts-cancel-tab', tabId: 3, source: 'service-worker' }));
 });
 
-it('keeps playback through same-document fragment updates but not reloads or navigations', async () => {
+it('does not infer a document change from loading or URL updates after worker restart', async () => {
   const doc = 'https://docs.google.com/document/d/x/edit?tab=t.0';
   receive({ type: 'tts-pause', sessionId: 'A', genId: 1 }, { tab: { id: 5 }, frameId: 0, url: doc });
   await vi.waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledTimes(1));
   chrome.runtime.sendMessage.mockClear();
+  background.main();
   tabUpdated(5, { status: 'loading', url: `${doc}#heading=h.abc` });
   tabUpdated(5, { status: 'loading', url: `${doc}#heading=h.abc` });
+  tabUpdated(5, { status: 'loading' });
+  tabUpdated(5, { status: 'loading', url: 'https://docs.google.com/document/d/other/edit' });
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
-  tabUpdated(5, { status: 'loading' });
+});
+
+it('binds only the Chrome sender document, even when the tab has a new occupant', async () => {
+  const owner = { sessionId: 'A', genId: 1 };
+  receive({ type: 'tts-play-paragraph', ...owner, documentId: 'fake' }, { tab: { id: 5 }, documentId: 'old' });
   await vi.waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(
-    { type: 'tts-cancel-tab', tabId: 5, source: 'service-worker' }));
-  chrome.runtime.sendMessage.mockClear();
-  tabUpdated(5, { status: 'loading', url: 'https://docs.google.com/document/d/other/edit' });
-  await vi.waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(
-    { type: 'tts-cancel-tab', tabId: 5, source: 'service-worker' }));
+    expect.objectContaining({ documentId: 'old', tabId: 5 })));
+  chrome.tabs.sendMessage.mockRejectedValueOnce(new Error('Document no longer exists'));
+  const result = await new Promise(resolve => {
+    expect(receive({ type: 'tts-bind-document', source: 'offscreen', tabId: 5, documentId: 'old', ...owner }, {}, resolve)).toBe(true);
+  });
+  expect(result).toBe(false);
+  expect(chrome.tabs.sendMessage).toHaveBeenCalledExactlyOnceWith(5,
+    { type: 'tts-bind-document', tabId: 5, ...owner }, { documentId: 'old' });
 });
 
 it('does not create an offscreen document just to cancel a closed tab', async () => {

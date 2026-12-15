@@ -13,6 +13,7 @@ import { DEFAULT_LANGUAGE_ID } from './languages.js';
 export class RemoteTTS extends EventTarget {
   // getRandomValues also works on HTTP pages (unlike randomUUID).
   #sessionId = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  #intentId = 0;
   #genId = 0;
   #indexMap = []; // [{ paragraphIndex, startSentenceIndex, para }]
   #currentEntryIdx = 0;
@@ -21,11 +22,19 @@ export class RemoteTTS extends EventTarget {
   #voiceId = DEFAULT_VOICE_ID;
   #language = DEFAULT_LANGUAGE_ID;
   #listener = null;
+  #unbind = null;
 
   constructor() {
     super();
-    this.#listener = (msg) => this.#handleMessage(msg);
+    this.#listener = (msg, sender, respond) => this.#handleMessage(msg, respond);
     chrome.runtime.onMessage.addListener(this.#listener);
+  }
+
+  // Reserve click order without changing which generation receives controls and events.
+  registerPlay() {
+    const intentId = ++this.#intentId;
+    chrome.runtime.sendMessage({ type: 'tts-play-intent', source: 'content', sessionId: this.#sessionId, intentId });
+    return intentId;
   }
 
   /**
@@ -33,7 +42,7 @@ export class RemoteTTS extends EventTarget {
    * Builds a paragraph-level index map and sends paragraphs one at a time to offscreen.
    * Sentence offsets allow seeking without guessing normalized word indices.
    */
-  play(paragraphs, fromParagraph = 0, fromWord = 0, speed = 1.0, language = this.#language, volume = this.#volume) {
+  play(paragraphs, fromParagraph = 0, fromWord = 0, speed = 1.0, language = this.#language, volume = this.#volume, intentId = this.registerPlay()) {
     this.#language = language || DEFAULT_LANGUAGE_ID;
     this.#speed = speed;
     this.#volume = volume;
@@ -48,7 +57,7 @@ export class RemoteTTS extends EventTarget {
     }
 
     this.#currentEntryIdx = 0;
-    this.#sendCurrentParagraph();
+    this.#sendCurrentParagraph(intentId);
   }
 
   pause() {
@@ -61,6 +70,12 @@ export class RemoteTTS extends EventTarget {
 
   stop() {
     this.#send({ type: 'tts-cancel' });
+    this.#retirePlayback();
+  }
+
+  #retirePlayback() {
+    this.#unbind?.();
+    this.#indexMap = [];
     this.#genId++;
   }
 
@@ -84,6 +99,34 @@ export class RemoteTTS extends EventTarget {
 
   // --- Private ---
 
+  #bindDocument(msg, respond) {
+    this.#unbind?.();
+    const port = chrome.runtime.connect({ name: `tts:${this.#sessionId}:${msg.genId}` });
+    const unbind = () => {
+      this.#unbind = null;
+      window.removeEventListener('pagehide', onHide);
+      respond?.(false);
+      port.disconnect();
+    };
+    const end = () => {
+      if (this.#unbind !== unbind) return;
+      unbind();
+      this.#handleMessage({ ...msg, type: 'tts-superseded' });
+    };
+    const onHide = event => {
+      console.log('[Pocket Speechify] Player pagehide triggered');
+      // A cached page can return with its old UI but without its port.
+      if (event.persisted) end();
+    };
+    this.#unbind = unbind;
+    window.addEventListener('pagehide', onHide);
+    port.onDisconnect.addListener(end);
+    port.onMessage.addListener(() => {
+      respond?.(true);
+      respond = null;
+    });
+  }
+
   #send(msg) {
     chrome.runtime.sendMessage({ ...msg, sessionId: this.#sessionId, genId: this.#genId, source: 'content' });
   }
@@ -103,11 +146,11 @@ export class RemoteTTS extends EventTarget {
       .reduce((sum, s) => sum + s.words.length, 0);
   }
 
-  #sendCurrentParagraph() {
+  #sendCurrentParagraph(intentId) {
     const entry = this.#indexMap[this.#currentEntryIdx];
     if (!entry) {
       // Final completion also releases offscreen resources and the system wake lock.
-      this.#send({ type: 'tts-cancel' });
+      this.stop();
       this.dispatchEvent(new CustomEvent('end'));
       return;
     }
@@ -124,6 +167,7 @@ export class RemoteTTS extends EventTarget {
     this.#send({
       type: 'tts-play-paragraph',
       startPlayback: this.#currentEntryIdx === 0,
+      ...(intentId !== undefined && { intentId }),
       paragraphText: para.text,
       paragraphIndex,
       startSentenceIndex,
@@ -136,16 +180,19 @@ export class RemoteTTS extends EventTarget {
     });
   }
 
-  #handleMessage(msg) {
+  #handleMessage(msg, respond) {
     if (!msg || !msg.type) return;
     // Only process messages relayed by service worker (which strips the source field).
     if (msg.source) return;
     if (msg.sessionId !== this.#sessionId || msg.genId !== this.#genId) return;
 
     switch (msg.type) {
+      case 'tts-bind-document':
+        this.#bindDocument(msg, respond);
+        return true;
       case 'tts-superseded': {
         // Invalidate late events without cancelling the replacement owner's audio.
-        this.#genId++;
+        this.#retirePlayback();
         this.dispatchEvent(new CustomEvent('end'));
         break;
       }
@@ -197,6 +244,7 @@ export class RemoteTTS extends EventTarget {
   }
 
   destroy() {
+    this.#unbind?.();
     if (this.#listener) {
       chrome.runtime.onMessage.removeListener(this.#listener);
       this.#listener = null;

@@ -56,7 +56,7 @@ function groupItems(items, tree) {
   return blocks;
 }
 
-function paragraphFromRuns(runs, page, block) {
+function paragraphFromRuns(runs, page, block, epoch) {
   let text = '', newline = false;
   const spans = [];
   for (const run of runs) {
@@ -74,26 +74,62 @@ function paragraphFromRuns(runs, page, block) {
     newline ||= run.hasEOL;
   }
   const para = buildParagraph(null, text, 'pdf');
-  return para && { ...para, page, identity: `pdf:${page}:${block}`, spans, origin: runs[0].transform.slice(4) };
+  return para && { ...para, page, identity: `pdf:${epoch}:${page}:${block}`, spans, origin: runs[0].transform.slice(4) };
 }
 
-export function createPdfSource({ pdfDocument, pdfViewer, eventBus }) {
+export function createPdfSource({ pdfViewer, eventBus }) {
   const paragraphs = [];
-  const ready = (async () => {
-    for (let n = 1; n <= pdfDocument.numPages; n++) {
-      const page = await pdfDocument.getPage(n);
-      const [content, tree] = await Promise.all([
-        page.getTextContent({ includeMarkedContent: true, disableNormalization: true }), page.getStructTree(),
-      ]);
-      groupItems(content.items, tree).forEach((runs, i) => {
-        const para = paragraphFromRuns(runs, n, i);
-        if (para) paragraphs.push(para);
-      });
+  const ready = Promise.withResolvers();
+  let active = null, epoch = 0, notify;
+
+  function reset() {
+    console.log('[Pocket Speechify] PDF document reset triggered');
+    active = null;
+    epoch++;
+    paragraphs.length = 0;
+    notify?.();
+  }
+
+  async function load() {
+    console.log('[Pocket Speechify] PDF extraction triggered');
+    const pdfDocument = pdfViewer.pdfDocument;
+    if (!pdfDocument || active === pdfDocument) return;
+    active = pdfDocument;
+    const revision = epoch;
+    const current = () => revision === epoch && pdfViewer.pdfDocument === pdfDocument;
+    const next = [];
+    try {
+      for (let n = 1; n <= pdfDocument.numPages; n++) {
+        const page = await pdfDocument.getPage(n);
+        if (!current()) return;
+        const [content, tree] = await Promise.all([
+          page.getTextContent({ includeMarkedContent: true, disableNormalization: true }), page.getStructTree(),
+        ]);
+        if (!current()) return;
+        groupItems(content.items, tree).forEach((runs, i) => {
+          const para = paragraphFromRuns(runs, n, i, revision);
+          if (para) next.push(para);
+        });
+      }
+    } catch (error) {
+      if (!current()) return;
+      console.error('[Pocket Speechify] PDF extraction failed:', error);
+      next.length = 0;
     }
-  })();
-  const viewFor = index => pdfViewer.getPageView(paragraphs[index].page - 1);
+    // Consumers keep this array for the viewer's lifetime. Publish only complete documents.
+    for (const paragraph of next) paragraphs.push(paragraph);
+    ready.resolve();
+    if (paragraphs.length) notify?.();
+  }
+  eventBus.on('pagesdestroy', reset);
+  eventBus.on('pagesinit', load);
+
+  function viewFor(index) {
+    if (!paragraphs[index] || active !== pdfViewer.pdfDocument) return null;
+    return pdfViewer.getPageView(paragraphs[index].page - 1);
+  }
   function rangeRects(index, start, end) {
-    const builder = viewFor(index).textLayer;
+    const builder = viewFor(index)?.textLayer;
     if (!builder?.div.isConnected || builder.div.hidden) return [];
     const divs = builder.highlighter?.textDivs;
     const boxes = [];
@@ -124,6 +160,7 @@ export function createPdfSource({ pdfDocument, pdfViewer, eventBus }) {
       const rect = rangeRects(index, start, end)[0];
       if (rect) return rect;
       const page = viewFor(index);
+      if (!page) return null;
       const [, y] = page.viewport.convertToViewportPoint(...paragraphs[index].origin);
       const top = page.div.getBoundingClientRect().top + y;
       return { top, bottom: top + 1, height: 1, estimated: true };
@@ -141,7 +178,7 @@ export function createPdfSource({ pdfDocument, pdfViewer, eventBus }) {
     viewport: () => pdfViewer.container.getBoundingClientRect(),
     scroller: () => pdfViewer.container,
     onChange(fn) {
-      const events = ['textlayerrendered', 'scalechanging', 'pagesdestroy'];
+      const events = ['textlayerrendered', 'scalechanging'];
       for (const event of events) eventBus.on(event, fn);
       return () => { for (const event of events) eventBus.off(event, fn); };
     },
@@ -149,9 +186,16 @@ export function createPdfSource({ pdfDocument, pdfViewer, eventBus }) {
     destroy() {},
   };
   return {
-    site: 'pdf', ready, geometry, getParagraphs: () => paragraphs,
+    site: 'pdf', ready: ready.promise, geometry, getParagraphs: () => paragraphs,
     get metadata() { return { autoShow: true, hasPlayableContent: !!paragraphs.length }; },
     getStartParagraph: () => paragraphs.findIndex(p => p.page >= pdfViewer.currentPageNumber),
-    refresh() {}, subscribe() {}, destroy: geometry.destroy,
+    refresh() {},
+    subscribe(fn) { notify = fn; },
+    destroy() {
+      eventBus.off('pagesdestroy', reset);
+      eventBus.off('pagesinit', load);
+      notify = null;
+      reset();
+    },
   };
 }

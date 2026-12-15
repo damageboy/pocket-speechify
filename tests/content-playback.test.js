@@ -332,9 +332,70 @@ it('restores independent language profiles after switches, reloads and new pages
   expect(request()).toMatchObject({ language: 'french_24l', voiceId: 'marius', speed: 1.2 });
 });
 
+function deferDetection() {
+  const send = chrome.runtime.sendMessage.getMockImplementation();
+  const { promise, resolve } = Promise.withResolvers();
+  chrome.runtime.sendMessage.mockImplementation(msg => msg.type === 'speech-detect-language' ? promise : send(msg));
+  return resolve;
+}
+
+it('reserves before async refresh and respects Stop before it resolves', async () => {
+  cleanup();
+  const { bootPlayer } = await import('../src/boot-player.js');
+  const { createContentSource } = await import('../src/content-extractor.js');
+  const url = new URL(location.href);
+  const source = createContentSource(url, document);
+  const gate = Promise.withResolvers();
+  source.refresh = () => gate.promise;
+  await bootPlayer(source, url, fn => { cleanup = fn; });
+  const playing = ui.actions.play();
+  expect(chrome.runtime.sendMessage.mock.calls.at(-1)[0].type).toBe('tts-play-intent');
+  ui.actions.stop();
+  gate.resolve();
+  await playing;
+  expect(request()).toBeUndefined();
+});
+
+it('plays the refreshed snapshot even if the refresh retires the previous queue', async () => {
+  await ui.actions.play();
+  const old = request();
+  document.getElementById('first').textContent = 'New article. '.repeat(40).trim();
+  await ui.actions.play();
+  expect(request().paragraphText).toBe(document.getElementById('first').textContent);
+  expect(request().intentId).not.toBe(old.intentId);
+});
+
+it.each(['pause', 'playing seek', 'paused seek'])('prevents pending Play from here undoing %s', async control => {
+  await ui.actions.play();
+  const old = request();
+  if (control === 'paused seek') ui.actions.pause();
+  const finish = deferDetection();
+  const playing = ui.actions.play(0);
+  const pending = chrome.runtime.sendMessage.mock.calls.at(-1)[0];
+  await refresh();
+  expect(request()).toBe(old);
+  if (control === 'pause') ui.actions.pause();
+  else ui.actions.skipForward();
+  finish({ isReliable: false, languages: [] });
+  await playing;
+  if (control !== 'playing seek') {
+    expect(request()).toBe(old);
+    expect(ui.state.get().playback).toBe('paused');
+    ui.actions.resume();
+  }
+  if (control === 'pause') {
+    expect(request()).toBe(old);
+    expect(chrome.runtime.sendMessage.mock.calls.at(-1)[0]).toMatchObject({ type: 'tts-resume', genId: old.genId });
+  } else {
+    expect(request().paragraphText).toBe(document.getElementById('second').textContent);
+    expect(request().intentId).not.toBe(pending.intentId);
+    const intents = chrome.runtime.sendMessage.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'tts-play-intent');
+    expect(intents.map(msg => msg.intentId)).toEqual([old.intentId, pending.intentId, request().intentId]);
+  }
+});
+
 it('ignores stale detection when a manual language choice supersedes playback preparation', async () => {
-  let finish;
-  chrome.runtime.sendMessage.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const finish = deferDetection();
   const playing = ui.actions.play();
   await Promise.resolve();
   await ui.actions.setLanguage('german');
@@ -345,8 +406,7 @@ it('ignores stale detection when a manual language choice supersedes playback pr
 });
 
 it('stop cancels a pending playback start', async () => {
-  let finish;
-  chrome.runtime.sendMessage.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const finish = deferDetection();
   const playing = ui.actions.play();
   await Promise.resolve();
   ui.actions.stop();
@@ -365,8 +425,7 @@ it('reads same-language changes from another tab on next playback, not during pl
 });
 
 it('does not start changed content using a stale detection result', async () => {
-  let finish;
-  chrome.runtime.sendMessage.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const finish = deferDetection();
   const playing = ui.actions.play();
   document.getElementById('first').textContent = 'Un nouvel article français. '.repeat(40);
   await refresh();

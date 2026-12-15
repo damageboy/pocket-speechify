@@ -14,14 +14,12 @@ export default defineUnlistedScript(() => {
     options.set('disablePreferences', true);
     options.set('defaultUrl', '');
     options.set('enableScripting', false);
-    // History writes on scroll surface as tabs.onUpdated({status:'loading'})
-    // without a URL, indistinguishable from reload to the playback owner.
+    // Keep the original source URL stable as the reader scrolls.
     options.set('disableHistory', true);
     await app.initializedPromise;
-    const loaded = new Promise(resolve => app.eventBus.on('pagesloaded', resolve, { once: true }));
+    const source = createPdfSource(app);
+    const player = bootPlayer(source, url, fn => window.addEventListener('pagehide', fn, { once: true }));
     // Use the viewer API instead of modifying its cross-origin file= validator.
-    await app.open({ url: url.href });
-    await loaded;
-    await bootPlayer(createPdfSource(app), url, fn => window.addEventListener('pagehide', fn, { once: true }));
+    await Promise.all([app.open({ url: url.href }), player]);
   }, { once: true });
 });

@@ -11,8 +11,8 @@ let model = null;
 let sampleRate = 24000;
 let timestamps = false;
 let cancelledGenId = -1;
-let activeStreamToken = 0;
 let generationPaused = false;
+let wakeGeneration = null;
 
 function diag(m) {
   console.log(m);
@@ -89,8 +89,8 @@ self.onmessage = async (e) => {
     case 'generate': {
       try {
         generationPaused = false;
-        activeStreamToken++;
-        await runGeneration(msg.genId, msg.text, activeStreamToken);
+        const type = await runGeneration(msg.genId, msg.text);
+        self.postMessage({ type, genId: msg.genId });
       } catch (err) {
         diag(`[TTS Worker] generate ERROR: ${err}`);
         self.postMessage({ type: 'error', genId: msg.genId, error: String(err) });
@@ -100,7 +100,7 @@ self.onmessage = async (e) => {
 
     case 'cancel': {
       cancelledGenId = Math.max(cancelledGenId, msg.genId);
-      activeStreamToken++;
+      wakeGeneration?.();
       break;
     }
 
@@ -111,17 +111,15 @@ self.onmessage = async (e) => {
 
     case 'resume-generation': {
       generationPaused = false;
+      wakeGeneration?.();
       break;
     }
   }
 };
 
-async function runGeneration(genId, text, streamToken) {
-  if (genId <= cancelledGenId) return;
-  if (!model || !model.is_ready()) {
-    self.postMessage({ type: 'error', genId, error: 'Model not ready' });
-    return;
-  }
+async function runGeneration(genId, text) {
+  if (genId <= cancelledGenId) return 'cancelled';
+  if (!model || !model.is_ready()) throw new Error('Model not ready');
 
   diag(`[TTS Worker] Starting generation: genId=${genId}, text="${text.substring(0, 60)}${text.length > 60 ? '...' : ''}"`);
 
@@ -137,10 +135,10 @@ async function runGeneration(genId, text, streamToken) {
   const steadyChunkSamples = Math.max(1024, Math.floor(sampleRate * 0.11));
 
   try {
-    while (streamToken === activeStreamToken) {
+    while (true) {
       if (genId <= cancelledGenId) {
         diag(`[TTS Worker] Cancelled at chunk ${chunkCount}`);
-        return;
+        return 'cancelled';
       }
 
       const targetSamples = chunkCount < 3 ? startChunkSamples : steadyChunkSamples;
@@ -177,8 +175,9 @@ async function runGeneration(genId, text, streamToken) {
       if (chunkCount % 6 === 0) {
         await sleep(0);
         // Wait while paused by backpressure (queue full)
-        while (generationPaused && streamToken === activeStreamToken) {
-          await sleep(50);
+        while (generationPaused && genId > cancelledGenId) {
+          await new Promise(resolve => { wakeGeneration = resolve; });
+          wakeGeneration = null;
         }
       }
     }
@@ -186,11 +185,6 @@ async function runGeneration(genId, text, streamToken) {
     stream.free();
   }
 
-  if (streamToken !== activeStreamToken) {
-    diag(`[TTS Worker] Generation aborted`);
-    return;
-  }
-
   diag(`[TTS Worker] Generation complete: ${chunkCount} chunks`);
-  self.postMessage({ type: 'done', genId });
+  return 'done';
 }

@@ -1,18 +1,19 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createStretchProcessor } from '../src/stretch-processor.js';
 
 vi.mock('wxt/browser', () => ({ get browser() { return globalThis.browser; } }));
 
 vi.mock('../src/stretch-processor.js', () => ({
-  createStretchProcessor: async () => ({
+  createStretchProcessor: vi.fn(async () => ({
     reset() {},
     flush: () => [],
     inputLatency: 0,
     outputLatency: 0,
     process: (data, speed) => new Float32Array(Math.round(data.length / speed)),
-  }),
+  })),
 }));
 
-let receive, messages, workers, contexts, deferLoadReplies;
+let receive, connect, messages, workers, contexts, deferLoadReplies, deferCancel;
 beforeEach(async () => {
   vi.resetModules();
   vi.useFakeTimers();
@@ -20,10 +21,15 @@ beforeEach(async () => {
   workers = [];
   contexts = [];
   deferLoadReplies = false;
+  deferCancel = false;
   // Chrome offscreen documents expose runtime, but not storage or other extension APIs.
   vi.stubGlobal('browser', { runtime: {
     onMessage: { addListener: fn => { receive = fn; } },
-    sendMessage: msg => { messages.push(msg); },
+    onConnect: { addListener: fn => { connect = fn; } },
+    sendMessage: msg => {
+      messages.push(msg);
+      if (msg.type === 'tts-bind-document') return Promise.resolve(true);
+    },
     getURL: () => 'data:text/javascript,export default function(){}',
   } });
   vi.stubGlobal('caches', { open: async () => ({ match: async () => ({ arrayBuffer: async () => new ArrayBuffer(1) }) }) });
@@ -52,6 +58,9 @@ beforeEach(async () => {
     constructor() { super(); workers.push(this); }
     postMessage(msg) {
       this.sent.push(msg);
+      if (msg.type === 'cancel' && !deferCancel) {
+        queueMicrotask(() => this.emit({ type: 'cancelled', genId: msg.genId }));
+      }
       if (!deferLoadReplies && (msg.type === 'load-model' || msg.type === 'load-voice')) {
         queueMicrotask(() => this.emit({
           type: msg.type === 'load-model' ? 'model-ready' : 'voice-ready',
@@ -62,21 +71,36 @@ beforeEach(async () => {
     emit(data) {
       this.dispatchEvent(new MessageEvent('message', { data }));
     }
-    terminate() {}
+    terminate = vi.fn();
   });
   await import('../entrypoints/offscreen/main.js');
 });
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-async function play(overrides = {}) {
-  receive({
+function reserve({ tabId, documentId, sessionId, intentId }) {
+  receive({ source: 'service-worker', type: 'tts-play-intent', tabId, documentId, sessionId, intentId });
+}
+
+function sendParagraph(msg) {
+  if (!msg.startPlayback) return receive(msg);
+  const start = { ...msg, intentId: msg.genId };
+  reserve(start);
+  receive(start);
+}
+
+function requestPlay(overrides = {}) {
+  sendParagraph({
     source: 'service-worker', type: 'tts-play-paragraph', genId: 7, tabId: 9, sessionId: 'A',
     startPlayback: true, textRules: [],
     paragraphText: 'Skipped sentence. Tiny elephant.', paragraphIndex: 2,
     startSentenceIndex: 1, startParaWordOffset: 2, sentenceWordOffsets: [0, 2],
     language: 'english', voiceId: 'alba', speed: 1, ...overrides,
   });
+}
+
+async function play(overrides = {}) {
+  requestPlay(overrides);
   await vi.advanceTimersByTimeAsync(25);
   const worker = workers.at(-1);
   const request = worker.sent.findLast(m => m.type === 'generate');
@@ -86,6 +110,162 @@ async function play(overrides = {}) {
 
 const wordMessages = () => messages.filter(m => m.type === 'tts-word');
 const keepAwake = () => messages.findLast(m => m.type === 'tts-keep-awake')?.active;
+
+it.each(['cancelled', 'done', 'error'])('dispatches only the latest waiting Play after %s', async type => {
+  deferCancel = true;
+  requestPlay({ genId: 1 });
+  await vi.advanceTimersByTimeAsync(0);
+  const worker = workers[0];
+  const starts = () => worker.sent.filter(m => m.type === 'generate');
+  expect(starts()).toHaveLength(1);
+  const first = starts()[0];
+  for (let i = 2; i <= 16; i++) {
+    requestPlay({ genId: i, paragraphText: `Read paragraph number ${i}.`, voiceId: 'anna' });
+    await vi.advanceTimersByTimeAsync(25);
+  }
+  expect(starts()).toEqual([first]);
+  expect(worker.sent.filter(m => m.type === 'cancel')).toEqual([{ type: 'cancel', genId: first.genId }]);
+  expect(worker.sent.filter(m => m.type === 'load-voice')).toHaveLength(1);
+  worker.emit({ type, genId: first.genId, error: 'obsolete' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(worker.sent.slice(-2)).toMatchObject([
+    { type: 'load-voice', voiceId: 'anna' }, { type: 'generate', text: 'number 16.' },
+  ]);
+  worker.emit({ type: 'cancelled', genId: first.genId });
+  requestPlay({ genId: 17 });
+  await vi.advanceTimersByTimeAsync(25);
+  expect(starts()).toHaveLength(2);
+  expect(messages.some(m => m.type === 'tts-paragraph-done')).toBe(false);
+});
+
+it('drops a waiting Play on Stop and ignores the retired worker after replacement', async () => {
+  deferCancel = true;
+  const first = await play();
+  requestPlay({ genId: 8 });
+  await vi.advanceTimersByTimeAsync(0); // Finish document binding before stopping the waiter.
+  receive({ source: 'service-worker', type: 'tts-cancel', tabId: 9, sessionId: 'A', genId: 8 });
+  first.worker.emit({ type: 'cancelled', genId: first.genId });
+  await vi.advanceTimersByTimeAsync(25);
+  expect(first.worker.sent.filter(m => m.type === 'generate')).toHaveLength(1);
+  await play({ genId: 9 });
+  const next = await play({ genId: 10, language: 'german', voiceId: 'juergen' });
+  expect(next.worker).not.toBe(first.worker);
+  first.worker.emit({ type: 'done', genId: next.genId });
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(messages.some(m => m.type === 'tts-paragraph-done')).toBe(false);
+  next.worker.emit({ type: 'done', genId: next.genId });
+  await vi.advanceTimersByTimeAsync(25);
+  expect(messages.filter(m => m.type === 'tts-paragraph-done')).toHaveLength(1);
+});
+
+it.each(['crash', 'timeout'])('settles a waiting Play once on cancellation %s', async failure => {
+  deferCancel = true;
+  const { worker } = await play();
+  requestPlay({ genId: 8 });
+  await vi.advanceTimersByTimeAsync(0); // The replacement must already be waiting for cleanup.
+  if (failure === 'crash') worker.dispatchEvent(new Event('error'));
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(messages.filter(m => m.type === 'tts-paragraph-done')).toMatchObject([{ genId: 8, fatal: true }]);
+  expect(keepAwake()).toBe(false);
+  expect((await play({ genId: 9 })).worker).not.toBe(worker);
+});
+
+const page = { source: 'service-worker', type: 'tts-play-paragraph', startPlayback: true,
+  tabId: 9, sessionId: 'A', intentId: 1, genId: 7, paragraphText: 'Page.', speed: 1, textRules: [] };
+const pdf = { ...page, tabId: 10, sessionId: 'B', paragraphText: 'PDF.' };
+
+it.each(['tts-cancel-tab', 'tts-clear-cache'])('drops an unconsumed reservation on %s', async type => {
+  caches.delete = vi.fn();
+  reserve(page);
+  receive({ source: 'service-worker', type, tabId: page.tabId });
+  receive(page);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(contexts).toHaveLength(0);
+  expect(messages.filter(m => m.type === 'tts-superseded')).toMatchObject([{ sessionId: 'A' }]);
+});
+
+it('does not replace a live stretcher when a superseded initialization finishes late', async () => {
+  const first = Promise.withResolvers();
+  createStretchProcessor.mockReturnValueOnce(first.promise);
+  requestPlay();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(workers[0].sent.at(-1).type).toBe('load-voice');
+  const { worker, genId, ctx } = await play({ tabId: 10, sessionId: 'B' });
+  const chunk = { type: 'chunk', genId, data: new Float32Array(2400) };
+  worker.emit(chunk);
+  await vi.advanceTimersByTimeAsync(25);
+  const process = vi.fn(data => data);
+  first.resolve({ process });
+  await vi.advanceTimersByTimeAsync(0);
+  worker.emit(chunk);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(ctx.sources).toHaveLength(2);
+  expect(process).not.toHaveBeenCalled();
+});
+
+it('requires the reserving tab, document, session and intent without consuming mismatches', async () => {
+  reserve(page);
+  receive({ ...page, tabId: 10 });
+  receive({ ...page, documentId: 'previous' });
+  receive({ ...page, sessionId: 'previous' });
+  receive({ ...page, intentId: 0, genId: 6 });
+  expect(keepAwake()).not.toBe(true);
+  receive(page);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(keepAwake()).toBe(true);
+  expect(messages.filter(m => m.type === 'tts-superseded')).toHaveLength(4);
+});
+
+it('rejects a slower page before and after the PDF starts, without ending a duplicate winner', async () => {
+  reserve(page);
+  reserve(pdf);
+  receive(page);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(workers).toHaveLength(0);
+  receive(pdf);
+  await vi.advanceTimersByTimeAsync(25);
+  receive(page);
+  receive(pdf);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(workers[0].sent.filter(m => m.type === 'generate')).toHaveLength(1);
+  expect(messages.filter(m => m.type === 'tts-superseded').map(m => m.sessionId)).toEqual(['A', 'A']);
+  expect(contexts[0].state).not.toBe('closed');
+  expect(keepAwake()).toBe(true);
+  receive({ ...pdf, type: 'tts-cancel' });
+  receive(pdf);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(keepAwake()).toBe(false);
+  expect(workers[0].sent.filter(m => m.type === 'generate')).toHaveLength(1);
+});
+
+it('allows an owner continuation without consuming a different pending start', async () => {
+  const first = await play();
+  reserve(pdf);
+  expect(first.ctx.state).not.toBe('closed');
+  first.worker.emit({ type: 'done', genId: first.genId });
+  await vi.advanceTimersByTimeAsync(25);
+  const next = await play({ startPlayback: false, paragraphIndex: 3 });
+  expect(next.genId).not.toBe(first.genId);
+  receive(pdf);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(next.ctx.state).toBe('closed');
+  expect(messages.filter(m => m.type === 'tts-superseded').map(m => m.sessionId)).toEqual(['A']);
+});
+
+it('retires only an abandoned older generation of the rejected client', async () => {
+  const first = await play();
+  const replacement = { ...page, intentId: 8, genId: 8 };
+  reserve(replacement);
+  reserve(pdf);
+  receive({ ...page, genId: 6 });
+  expect(first.ctx.state).not.toBe('closed');
+  receive(replacement);
+  expect(first.ctx.state).toBe('closed');
+  expect(keepAwake()).toBe(false);
+  receive(pdf);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(keepAwake()).toBe(true);
+});
 
 it('holds the system awake across paragraphs, releases on pause and completion, and ignores stale controls', async () => {
   const first = await play();
@@ -182,7 +362,7 @@ it('skips fully removed paragraphs without sending blank text to WASM or recordi
   const textRules = [
     { name: 'Remove', pattern: '[\\s\\S]+', replacement: '', flags: 'g', enabled: true },
   ];
-  receive({ source: 'service-worker', type: 'tts-play-paragraph', genId: 7, tabId: 9, sessionId: 'A',
+  sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph', genId: 7, tabId: 9, sessionId: 'A',
     startPlayback: true, paragraphText: 'Remove me.', speed: 1, textRules });
   await vi.advanceTimersByTimeAsync(25);
   expect(workers.flatMap(worker => worker.sent).some(m => m.type === 'generate')).toBe(false);
@@ -210,6 +390,20 @@ it('uses original text and exact seek offsets, and resumes each new paragraph au
   const next = await play({ paragraphIndex: 3, startPlayback: false });
   expect(next.genId).not.toBe(first.genId);
   expect(next.ctx.state).toBe('running');
+});
+
+it('schedules waiting audio on Resume even when every Pause beats the scheduler tick', async () => {
+  const { worker, genId, ctx } = await play();
+  const control = { source: 'service-worker', tabId: 9, sessionId: 'A', genId: 7 };
+  for (let i = 0; i < 4; i++) {
+    receive({ ...control, type: 'tts-pause' });
+    worker.emit({ type: 'chunk', genId, data: new Float32Array(480) });
+    expect(ctx.sources).toHaveLength(i);
+    receive({ ...control, type: 'tts-resume' });
+    ctx.currentTime += 0.015;
+    await vi.advanceTimersByTimeAsync(15);
+    expect(ctx.sources).toHaveLength(i + 1);
+  }
 });
 
 it('keeps pending timestamps through pause and clears at the native word end', async () => {
@@ -310,7 +504,7 @@ it('keeps asynchronous load failure attached to its original owner', async () =>
   let rejectFetch;
   caches.open = async () => ({ match: async () => null });
   vi.stubGlobal('fetch', () => new Promise((resolve, reject) => { rejectFetch = reject; }));
-  receive({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7, startPlayback: true, paragraphText: 'Hello', speed: 1, textRules: [] });
+  sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7, startPlayback: true, paragraphText: 'Hello', speed: 1, textRules: [] });
   await vi.advanceTimersByTimeAsync(0);
   const failOld = rejectFetch;
   caches.open = async () => ({ match: async () => ({ arrayBuffer: async () => new ArrayBuffer(1) }) });
@@ -356,14 +550,14 @@ it.each([200, 206])('resumes download with HTTP %i and caches exactly the final 
     };
     return new Promise(resolve => { finishDownload = () => resolve(response); });
   }));
-  receive({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9,
+  sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9,
     sessionId: 'A', genId: 7, startPlayback: true, paragraphText: 'Hello.', speed: 1, textRules: [] });
   await vi.advanceTimersByTimeAsync(0);
   modelMissing = false;
   const next = await play({ tabId: 10, sessionId: 'B' });
   finishDownload();
   await vi.advanceTimersByTimeAsync(25);
-  expect(fetch).toHaveBeenCalledWith(expect.any(String), { headers: { Range: 'bytes=2-' } });
+  expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ headers: { Range: 'bytes=2-' } }));
   expect([...new Uint8Array(entries.get(url(key)))]).toEqual([1, 2, 3, 4]);
   expect(entries.has(url(key + '.partial'))).toBe(false);
   expect(messages.find(m => m.type === 'download-progress')).toMatchObject({ tabId: 9, sessionId: 'A', genId: 7, percent: 100 });
@@ -401,11 +595,11 @@ it('restarts from zero when the stored partial cannot be resumed', async () => {
       } },
     };
   }));
-  receive({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7,
+  sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7,
     startPlayback: true, paragraphText: 'Hello.', speed: 1, textRules: [] });
   await vi.advanceTimersByTimeAsync(25);
-  expect(fetch.mock.calls[0][1]).toEqual({ headers: { Range: 'bytes=1-' } });
-  expect(fetch.mock.calls[1][1]).toEqual({ headers: {} });
+  expect(fetch.mock.calls[0][1].headers).toEqual({ Range: 'bytes=1-' });
+  expect(fetch.mock.calls[1][1].headers).toEqual({});
   expect([...new Uint8Array(entries.get(url(key)))]).toEqual([1, 2, 3, 4]);
   expect(entries.has(url(key + '.partial'))).toBe(false);
 });
@@ -438,15 +632,127 @@ it('shares one in-flight download between concurrent requests for the same asset
     source: 'service-worker', type: 'tts-play-paragraph', tabId, sessionId, genId: 7,
     startPlayback: true, paragraphText: 'Hello.', speed: 1, textRules: [],
   });
-  receive(playFrom(9, 'A'));
+  sendParagraph(playFrom(9, 'A'));
   await vi.advanceTimersByTimeAsync(0);
-  receive(playFrom(10, 'B'));
+  sendParagraph(playFrom(10, 'B'));
   await vi.advanceTimersByTimeAsync(0);
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(finishFetch).toBeTypeOf('function');
   finishFetch();
   await vi.advanceTimersByTimeAsync(25);
   expect(modelCached).toBe(true);
+});
+
+it('reloads Alba when Anna replaced the WASM voice before her reply arrived', async () => {
+  const { worker } = await play();
+  deferLoadReplies = true;
+  requestPlay({ genId: 8, voiceId: 'anna' });
+  await vi.advanceTimersByTimeAsync(0);
+  const anna = worker.sent.at(-1);
+  expect(anna).toMatchObject({ type: 'load-voice', voiceId: 'anna' });
+  requestPlay({ tabId: 10, sessionId: 'B' });
+  await vi.advanceTimersByTimeAsync(0);
+  const alba = worker.sent.at(-1);
+  expect(alba).toMatchObject({ type: 'load-voice', voiceId: 'alba' });
+  worker.emit({ type: 'voice-ready', requestId: anna.requestId });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(worker.sent.filter(m => m.type === 'generate')).toHaveLength(1);
+  worker.emit({ type: 'voice-ready', requestId: alba.requestId });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(worker.sent.at(-1)).toMatchObject({ type: 'generate', voiceId: 'alba' });
+});
+
+const clearCache = () => receive({ source: 'service-worker', type: 'tts-clear-cache', tabId: 10 });
+
+it.each(['playing', 'paused', 'loading'])('clearing from another tab ends the %s owner immediately', async phase => {
+  caches.delete = async () => true;
+  deferLoadReplies = phase === 'loading';
+  requestPlay();
+  await vi.advanceTimersByTimeAsync(0);
+  const owner = { tabId: 9, sessionId: 'A', genId: 7 };
+  const worker = workers[0];
+  if (phase !== 'loading') {
+    worker.emit({ type: 'chunk', genId: worker.sent.at(-1).genId, data: new Float32Array(24000) });
+    await vi.advanceTimersByTimeAsync(25);
+    expect(contexts[0].sources).toHaveLength(1);
+  }
+  if (phase === 'paused') receive({ source: 'service-worker', type: 'tts-pause', ...owner });
+  clearCache();
+  expect(messages.filter(m => m.type === 'tts-superseded')).toMatchObject([owner]);
+  expect(contexts[0].state).toBe('closed');
+  expect(keepAwake()).toBe(false);
+  expect(worker.terminate).toHaveBeenCalledOnce();
+  requestPlay({ startPlayback: false });
+  await vi.advanceTimersByTimeAsync(30001);
+  expect(contexts).toHaveLength(1);
+  expect(messages.some(m => m.type === 'tts-paragraph-done')).toBe(false);
+});
+
+it('waits for cache deletion and starts a fresh download on immediate replay', async () => {
+  const { getModelCacheKey } = await import('../src/languages.js');
+  const key = getModelCacheKey('english');
+  const deletion = Promise.withResolvers();
+  const oldFetch = Promise.withResolvers();
+  caches.delete = () => deletion.promise;
+  const put = vi.fn();
+  caches.open = vi.fn(async () => ({
+    match: async k => k.endsWith(key) || k.endsWith('.partial') ? null : new Response('cached'),
+    put, delete: async () => true,
+  }));
+  vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(oldFetch.promise).mockResolvedValue(new Response('fresh')));
+  requestPlay();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fetch).toHaveBeenCalledOnce();
+  clearCache();
+  expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  caches.open.mockClear();
+  requestPlay({ genId: 8 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(caches.open).not.toHaveBeenCalled();
+  deletion.resolve(true);
+  await vi.advanceTimersByTimeAsync(25);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(workers[0].sent.at(-1).type).toBe('generate');
+  put.mockClear();
+  oldFetch.resolve(new Response('obsolete'));
+  await vi.advanceTimersByTimeAsync(25);
+  expect(put).not.toHaveBeenCalled();
+  expect(messages.some(m => m.genId === 7 && (m.type.startsWith('download-') || m.type === 'tts-paragraph-done'))).toBe(false);
+  expect(keepAwake()).toBe(true);
+});
+
+it('ignores an old document disconnect but cancels the current document on reload', async () => {
+  function bind(documentId, sessionId) {
+    let close;
+    connect({
+      name: `tts:${sessionId}:7`, sender: { tab: { id: 9 }, documentId },
+      onDisconnect: { addListener: fn => { close = fn; } },
+      postMessage: vi.fn(), disconnect: vi.fn(),
+    });
+    return close;
+  }
+  await play({ documentId: 'old' });
+  const oldDisconnect = bind('old', 'A');
+  const { ctx } = await play({ documentId: 'new', sessionId: 'B' });
+  expect(bind('old', 'B')).toBeUndefined();
+  const currentDisconnect = bind('new', 'B');
+  oldDisconnect();
+  expect(ctx.state).toBe('running');
+  expect(keepAwake()).toBe(true);
+  currentDisconnect();
+  expect(ctx.state).toBe('closed');
+  expect(keepAwake()).toBe(false);
+});
+
+it('never starts audio for a document lost before binding', async () => {
+  const send = browser.runtime.sendMessage;
+  browser.runtime.sendMessage = msg => msg.type === 'tts-bind-document' ? Promise.resolve(false) : send(msg);
+  requestPlay({ documentId: 'gone' });
+  await vi.advanceTimersByTimeAsync(25);
+  expect(contexts).toHaveLength(0);
+  expect(workers).toHaveLength(0);
+  expect(keepAwake()).toBe(false);
+  expect(messages.find(m => m.type === 'tts-superseded')).toMatchObject({ sessionId: 'A', genId: 7 });
 });
 
 it('cancels playback only for the tab that owned it', async () => {
@@ -467,7 +773,7 @@ it('cancels playback only for the tab that owned it', async () => {
 
 it('reports a worker failure during loading as a fatal error without waiting for a timeout', async () => {
   deferLoadReplies = true;
-  receive({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7,
+  sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7,
     startPlayback: true, paragraphText: 'Hello.', speed: 1, textRules: [] });
   await vi.advanceTimersByTimeAsync(0);
   const worker = workers.at(-1);
@@ -483,7 +789,7 @@ it('reports a worker failure during loading as a fatal error without waiting for
 
 it('reports an unresponsive worker load as a fatal error after the timeout', async () => {
   deferLoadReplies = true;
-  receive({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7,
+  sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9, sessionId: 'A', genId: 7,
     startPlayback: true, paragraphText: 'Hello.', speed: 1, textRules: [] });
   await vi.advanceTimersByTimeAsync(0);
   await vi.advanceTimersByTimeAsync(30000);
@@ -511,7 +817,7 @@ it('reports a worker crash during generation and cancels the paragraph', async (
 
 it('ignores a stale generation error while a new worker load is pending', async () => {
   deferLoadReplies = true;
-  const playFrom = (tabId, sessionId, genId) => receive({ source: 'service-worker', type: 'tts-play-paragraph',
+  const playFrom = (tabId, sessionId, genId) => sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph',
     tabId, sessionId, genId, startPlayback: true, paragraphText: 'Hello.', speed: 1, textRules: [] });
   playFrom(9, 'A', 7);
   await vi.advanceTimersByTimeAsync(0);
@@ -551,7 +857,7 @@ it.each(['tts-pause', 'tts-cancel'])('honors %s while the first play is awaiting
     if (key.endsWith('/' + getModelCacheKey('english'))) return new Promise(resolve => { loaded = resolve; });
     return new ArrayBuffer(1);
   } }) });
-  receive({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9,
+  sendParagraph({ source: 'service-worker', type: 'tts-play-paragraph', tabId: 9,
     sessionId: 'A', genId: 7, startPlayback: true, paragraphText: 'Hello.',
     paragraphIndex: 0, startSentenceIndex: 0, sentenceWordOffsets: [0], speed: 1, textRules: [] });
   await vi.advanceTimersByTimeAsync(0);

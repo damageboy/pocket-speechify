@@ -526,7 +526,7 @@ export async function initPillPlayer(
 				const desc = document.createElement("p");
 				desc.className = "settings-field-desc";
 				desc.textContent =
-					"Clears cached TTS models, tokenizers, and downloaded voice files stored in the extension cache. Assets will be re-downloaded on next use.";
+					"Stops playback in all tabs and clears cached models, tokenizers, and voices. They’ll download again the next time you press Play.";
 				const btn = document.createElement("button");
 				btn.className = "settings-action-btn";
 				btn.textContent = "Clear Cache";

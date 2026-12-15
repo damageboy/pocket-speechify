@@ -16,10 +16,6 @@ import {
 } from '../../src/languages.js';
 import { getTTSLoadPlan } from '../../src/tts-load-policy.js';
 
-// Signalsmith Stretch — must stay vendored (npm API incompatible).
-// Dynamic import: WASM is embedded in the .mjs, import.meta.url must resolve to public/lib/
-let SignalsmithStretchModule;
-
 const CACHE_NAME = 'pocket-tts-v2';
 const SAMPLE_RATE = 24000;
 
@@ -30,14 +26,17 @@ let audioCtx = null;
 let volumeGain = null;
 let currentVolume = 1;
 let worker = null;
-let currentGenId = -1;
+// A posted generate cannot be withdrawn from the worker's task queue.
+// Keep only the newest waiting Play here until the previous stream is free.
+let dispatched = null; // { worker, genId, cancelTimer, waiter }
+// One ID per paragraph, from asset preparation through audio completion.
 let internalGenCounter = 0;
-let activeLoadToken = 0;
 let currentSpeed = 1.0;
 let paused = false;
 let currentLoadedVoiceId = null;
 let currentLoadedLanguage = null;
-let playbackOwner = null; // { tabId, sessionId, genId }; survives service-worker restarts.
+let playbackOwner = null; // { tabId, documentId, sessionId, genId }; survives service-worker restarts.
+let pendingPlay = null; // Reserving a start does not interrupt the current owner.
 
 // --- Direct WASM stretch processor ---
 // Matches the Rust ssstretch::Stretch pattern: process(input, inputLen, output, outputLen)
@@ -80,9 +79,12 @@ function sendToServiceWorker(msg, owner = playbackOwner) {
   browser.runtime.sendMessage({ ...owner, ...msg, source: 'offscreen' });
 }
 
+function sameSession(msg, owner) {
+  return owner && msg.tabId === owner.tabId && msg.documentId === owner.documentId && msg.sessionId === owner.sessionId;
+}
+
 function isOwner(msg) {
-  return playbackOwner && msg.tabId === playbackOwner.tabId &&
-    msg.sessionId === playbackOwner.sessionId && msg.genId === playbackOwner.genId;
+  return sameSession(msg, playbackOwner) && msg.genId === playbackOwner.genId;
 }
 
 function updateKeepAwake() {
@@ -100,21 +102,14 @@ function cacheUrl(key) {
   return `https://pocket-tts-cache.local/${key}`;
 }
 
-async function getCached(key) {
-  const cache = await caches.open(CACHE_NAME);
+async function getCached(cache, key) {
   const resp = await cache.match(cacheUrl(key));
   if (!resp) return null;
   return resp.arrayBuffer();
 }
 
-async function putCache(key, data) {
-  const cache = await caches.open(CACHE_NAME);
+async function putCache(cache, key, data) {
   await cache.put(new Request(cacheUrl(key)), new Response(data));
-}
-
-async function deleteCache(key) {
-  const cache = await caches.open(CACHE_NAME);
-  await cache.delete(cacheUrl(key));
 }
 
 // --- Resumable download with progress ---
@@ -125,7 +120,8 @@ async function deleteCache(key) {
 // the asset or permanently stalls every later resume.
 
 const inFlightDownloads = new Map(); // cacheKey -> { promise, waiters: Set<owner> }
-let cacheEpoch = 0;
+let cacheLifetime = new AbortController();
+let cacheCleared = Promise.resolve();
 
 function parseContentRange(resp) {
   const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/.exec((resp.headers.get('content-range') || '').trim());
@@ -133,29 +129,30 @@ function parseContentRange(resp) {
   return { start: Number(match[1]), total: match[3] === '*' ? null : Number(match[3]) };
 }
 
-async function openDownload(url, startByte) {
+async function openDownload(url, startByte, signal) {
   const headers = {};
   if (startByte > 0) headers['Range'] = `bytes=${startByte}-`;
-  return fetch(url, { headers });
+  return fetch(url, { headers, signal });
 }
 
-async function downloadWithProgress({ url, cacheKey, asset, voiceId, language, flight, epoch }) {
+async function downloadWithProgress({ url, cacheKey, asset, voiceId, language, flight, cache, signal }) {
   const partialKey = `${cacheKey}.partial`;
   const broadcast = (msg) => {
+    if (signal.aborted) return;
     for (const waiter of flight.waiters) sendToServiceWorker(msg, waiter);
   };
 
-  const existing = await getCached(partialKey);
+  const existing = await getCached(cache, partialKey);
   let startByte = existing ? existing.byteLength : 0;
-  let resp = await openDownload(url, startByte);
+  let resp = await openDownload(url, startByte, signal);
 
   // A stored partial can be unusable (the server lost the file, or a previous
   // attempt left bytes the server will not range over). Restart once from zero.
   const storedRange = parseContentRange(resp);
   if (resp.status === 416 || (resp.status === 206 && storedRange && storedRange.start !== startByte)) {
-    await deleteCache(partialKey);
+    await cache.delete(cacheUrl(partialKey));
     startByte = 0;
-    resp = await openDownload(url, 0);
+    resp = await openDownload(url, 0, signal);
     const restartedRange = parseContentRange(resp);
     if (resp.status === 416 || (resp.status === 206 && restartedRange && restartedRange.start !== 0)) {
       throw new Error(`Download failed: cannot resume ${url}`);
@@ -178,8 +175,8 @@ async function downloadWithProgress({ url, cacheKey, asset, voiceId, language, f
   let lastProgressBucket = -1;
 
   const writePartial = async () => {
-    if (cacheEpoch !== epoch) return;
-    await putCache(partialKey, mergeChunks(chunks, received).buffer);
+    if (signal.aborted) return;
+    await putCache(cache, partialKey, mergeChunks(chunks, received).buffer);
   };
 
   try {
@@ -204,6 +201,7 @@ async function downloadWithProgress({ url, cacheKey, asset, voiceId, language, f
       }
     }
   } catch (err) {
+    if (signal.aborted) throw err;
     await writePartial().catch(() => {});
     logToSW(`[Offscreen] Download interrupted at ${(received / 1024 / 1024).toFixed(1)}MB. Will resume.`);
     throw err;
@@ -213,11 +211,11 @@ async function downloadWithProgress({ url, cacheKey, asset, voiceId, language, f
     await writePartial().catch(() => {});
     throw new Error(`Download incomplete: ${received}/${totalBytes} bytes`);
   }
-  if (cacheEpoch !== epoch) throw new Error('Cache cleared during download');
+  signal.throwIfAborted();
 
   const fullBuffer = mergeChunks(chunks, received);
-  await putCache(cacheKey, fullBuffer.buffer);
-  await deleteCache(partialKey);
+  await putCache(cache, cacheKey, fullBuffer.buffer);
+  await cache.delete(cacheUrl(partialKey));
   logToSW(`[Offscreen] ${asset}${voiceId ? ':' + voiceId : ''}${language ? ` (${language})` : ''} cached (${(received / 1024 / 1024).toFixed(1)}MB)`);
   broadcast({ type: 'download-complete', asset, voiceId, language });
   return fullBuffer.buffer;
@@ -337,13 +335,13 @@ function updateWordHighlight() {
     if (sentenceIndex !== currentParagraphMeta.sentenceIndex) {
       currentParagraphMeta.sentenceIndex = sentenceIndex;
       sendToServiceWorker({
-        type: 'tts-sentence-event', genId: currentGenId,
+        type: 'tts-sentence-event',
         detail: { paragraphIndex, sentenceIndex },
       });
     }
   }
   sendToServiceWorker({
-    type: 'tts-word', genId: currentGenId,
+    type: 'tts-word',
     detail: { paragraphIndex, wordIndex, word: word?.word ?? '' },
   });
 }
@@ -358,7 +356,8 @@ function checkBackpressure() {
 
 // --- Cancel ---
 
-function cancelGeneration(internalGen) {
+function cancelGeneration() {
+  internalGenCounter++;
   // Disconnect all scheduled sources. Separate try/catch blocks are critical: if stop()
   // throws (e.g. InvalidStateError when context is suspended and the source hasn't been
   // processed by the audio thread yet), disconnect() must still run so the source cannot
@@ -388,8 +387,16 @@ function cancelGeneration(internalGen) {
     oldCtx.close().catch(() => {});
   }
 
-  if (worker) {
-    worker.postMessage({ type: 'cancel', genId: internalGen });
+  if (dispatched) {
+    dispatched.waiter?.resolve();
+    dispatched.waiter = null;
+    if (dispatched.cancelTimer === null) {
+      const { worker: instance, genId } = dispatched;
+      dispatched.cancelTimer = setTimeout(() => {
+        handleWorkerFailure(instance, 'Timed out cancelling generation');
+      }, 30000);
+      instance.postMessage({ type: 'cancel', genId });
+    }
   }
 
   // Unblock the cancelled paragraph request.
@@ -400,16 +407,29 @@ function cancelGeneration(internalGen) {
   }
 }
 
-function cancelPlayback(genId) {
-  internalGenCounter++;
-  activeLoadToken++;
-  cancelGeneration(internalGenCounter - 1);
-  if (genId !== undefined) currentGenId = genId;
+function cancelPlayback() {
+  cancelGeneration();
   playbackOwner = null;
   updateKeepAwake();
 }
 
 // --- Message handling ---
+
+// This port runs directly from the originating document to offscreen. A
+// service-worker restart cannot disconnect it; a document replacement does.
+browser.runtime.onConnect.addListener(port => {
+  if (!port.name.startsWith('tts:')) return;
+  const owner = playbackOwner;
+  if (!owner || port.name !== `tts:${owner.sessionId}:${owner.genId}` ||
+      port.sender.tab?.id !== owner.tabId || port.sender.documentId !== owner.documentId) {
+    port.disconnect();
+    return;
+  }
+  port.onDisconnect.addListener(() => {
+    if (isOwner(owner)) cancelPlayback();
+  });
+  port.postMessage(true);
+});
 
 browser.runtime.onMessage.addListener((msg) => {
   if (!msg || !msg.type || msg.source !== 'service-worker') return;
@@ -417,8 +437,13 @@ browser.runtime.onMessage.addListener((msg) => {
   if (['tts-pause', 'tts-resume', 'tts-cancel', 'tts-set-speed', 'tts-set-volume'].includes(msg.type) && !isOwner(msg)) return;
 
   switch (msg.type) {
-    case 'tts-play-paragraph':
+    case 'tts-play-intent':
+      pendingPlay = msg;
+      break;
+    case 'tts-play-paragraph': {
+      const { signal } = cacheLifetime;
       handlePlayParagraph(msg).catch(err => {
+        if (signal.aborted) return; // Clear already ended this owner.
         console.error('[Offscreen] handlePlayParagraph error:', err);
         if (isOwner(msg)) cancelPlayback();
         // Load/download failures affect every paragraph: report them as fatal.
@@ -427,6 +452,7 @@ browser.runtime.onMessage.addListener((msg) => {
         });
       });
       break;
+    }
     case 'tts-pause':
       handlePause();
       break;
@@ -434,10 +460,11 @@ browser.runtime.onMessage.addListener((msg) => {
       handleResume();
       break;
     case 'tts-cancel':
-      cancelPlayback(msg.genId);
+      cancelPlayback();
       break;
     case 'tts-cancel-tab':
-      // The tab that owned playback was closed, discarded, or navigated away.
+      // The tab that owned playback was closed or discarded.
+      if (pendingPlay?.tabId === msg.tabId) pendingPlay = null;
       if (playbackOwner?.tabId === msg.tabId) cancelPlayback();
       break;
     case 'tts-set-speed':
@@ -452,28 +479,26 @@ browser.runtime.onMessage.addListener((msg) => {
       }
       break;
     case 'tts-clear-cache': {
-      // In-flight downloads check this epoch before writing, so a clear is not
-      // silently undone by a download that finishes after it.
-      cacheEpoch++;
-      const clearLoadToken = ++activeLoadToken;
-      caches.delete(CACHE_NAME).then(deleted => {
-        if (clearLoadToken !== activeLoadToken) return;
-        logToSW(`[Offscreen] Cache cleared: ${deleted}`);
-        if (worker) {
-          rejectWorkerRequests(worker, new Error('TTS worker terminated by cache clear'));
-          worker.terminate();
-          worker = null;
-        }
-        currentLoadedVoiceId = null;
-        currentLoadedLanguage = null;
-      });
+      pendingPlay = null;
+      if (playbackOwner) sendToServiceWorker({ type: 'tts-superseded' }, playbackOwner);
+      cancelPlayback();
+      retireWorker(new Error('TTS worker terminated by cache clear'));
+      cacheLifetime.abort();
+      cacheLifetime = new AbortController();
+      inFlightDownloads.clear();
+      cacheCleared = cacheCleared.then(() => caches.delete(CACHE_NAME))
+        .catch(err => console.error('[Offscreen] Cache clear failed:', err));
       break;
     }
   }
 });
 
 async function getOrDownloadAsset({ cacheKey, url, asset, voiceId = null, language }, owner) {
-  const cachedData = await getCached(cacheKey);
+  // Keep writes and partial cleanup on this cache even if a clear replaces it.
+  const { signal } = cacheLifetime;
+  const cache = await caches.open(CACHE_NAME);
+  const cachedData = await getCached(cache, cacheKey);
+  signal.throwIfAborted();
   if (cachedData) {
     logToSW(`[Offscreen] ${asset}${voiceId ? ':' + voiceId : ''} (${language}) loaded from cache`);
     return cachedData;
@@ -484,7 +509,7 @@ async function getOrDownloadAsset({ cacheKey, url, asset, voiceId = null, langua
     logToSW(`[Offscreen] ${asset}${voiceId ? ':' + voiceId : ''} (${language}) not cached, downloading...`);
     flight = { waiters: new Set() };
     flight.promise = downloadWithProgress({
-      url, cacheKey, asset, voiceId, language, flight, epoch: cacheEpoch,
+      url, cacheKey, asset, voiceId, language, flight, cache, signal,
     }).finally(() => {
       if (inFlightDownloads.get(cacheKey) === flight) inFlightDownloads.delete(cacheKey);
     });
@@ -533,13 +558,23 @@ async function loadVoiceAsset(language, voiceId, owner) {
 }
 
 async function handlePlayParagraph(msg) {
-  // Only an explicit play can take ownership; a late completion's next paragraph cannot.
-  if (!msg.startPlayback && !isOwner(msg)) {
+  // A duplicate start must not send tts-superseded to the winner itself.
+  if (msg.startPlayback && isOwner(msg)) return;
+  const accepted = msg.startPlayback
+    ? sameSession(msg, pendingPlay) && msg.intentId != null && pendingPlay.intentId === msg.intentId
+    : isOwner(msg);
+  if (!accepted) {
+    // RemoteTTS has already advanced past its old generation. If a different
+    // tab is still preparing, nobody can control that abandoned audio anymore.
+    if (msg.startPlayback && sameSession(msg, playbackOwner) && playbackOwner.genId < msg.genId) {
+      cancelPlayback();
+    }
     sendToServiceWorker({ type: 'tts-superseded' }, {
       tabId: msg.tabId, sessionId: msg.sessionId, genId: msg.genId,
     });
     return;
   }
+  if (msg.startPlayback) pendingPlay = null;
   const {
     genId,
     paragraphText,
@@ -561,19 +596,28 @@ async function handlePlayParagraph(msg) {
   if (isNewGeneration && playbackOwner) {
     sendToServiceWorker({ type: 'tts-superseded' }, playbackOwner);
   }
-  const owner = { tabId, sessionId, genId };
-  // Give every paragraph a unique worker ID, including continuous playback.
-  internalGenCounter++;
-  cancelGeneration(internalGenCounter - 1);
+  const owner = { tabId, sessionId, genId, documentId: msg.documentId };
+  cancelGeneration();
   playbackOwner = owner;
 
-  currentGenId = genId;
   currentSpeed = speed;
   currentVolume = normalizeVolumeSettings({ volume: msg.volume }).volume;
   const myInternalGen = internalGenCounter;
-  const myLoadToken = ++activeLoadToken;
+  const isCurrent = () => myInternalGen === internalGenCounter;
   if (isNewGeneration) paused = false;
   updateKeepAwake();
+
+  // Claim ownership synchronously so controls and later starts stay ordered.
+  // Wait for the document only here, never in the service worker's queue.
+  if (isNewGeneration) {
+    const bound = await browser.runtime.sendMessage({ ...owner, source: 'offscreen', type: 'tts-bind-document' });
+    if (!isCurrent()) return;
+    if (!bound) {
+      sendToServiceWorker({ type: 'tts-superseded' }, owner);
+      cancelPlayback();
+      return;
+    }
+  }
 
   // Seek in original page coordinates before applying the rules supplied by the service worker.
   const pageWords = [...paragraphText.matchAll(/\S+/g)];
@@ -586,10 +630,18 @@ async function handlePlayParagraph(msg) {
     return;
   }
 
+  // Wait before loading assets or mutating the same model's voice. A model
+  // replacement terminates the old worker and needs no acknowledgement.
+  if (dispatched && currentLoadedLanguage === language) {
+    await new Promise((resolve, reject) => { dispatched.waiter = { resolve, reject }; });
+    if (!isCurrent()) return;
+  }
+
   const ctx = getAudioContext();
 
   if (!paused && ctx.state === 'suspended') await ctx.resume();
-  if (myInternalGen !== internalGenCounter || myLoadToken !== activeLoadToken) return;
+  await cacheCleared;
+  if (!isCurrent()) return;
   nextStartTime = ctx.currentTime;
 
   // Always reset stretch processor between paragraphs to flush STFT
@@ -606,19 +658,22 @@ async function handlePlayParagraph(msg) {
   });
 
   const modelAssets = loadPlan.loadModel ? await loadModelAssets(language, owner) : null;
+  if (!isCurrent()) return;
   const voiceData = loadPlan.loadVoice ? await loadVoiceAsset(language, effectiveVoiceId, owner) : null;
-  if (myInternalGen !== internalGenCounter || myLoadToken !== activeLoadToken) return;
+  if (!isCurrent()) return;
 
-  const workerReady = await ensureWorker(modelAssets, voiceData, effectiveVoiceId, language, myInternalGen, myLoadToken);
-  if (!workerReady || myInternalGen !== internalGenCounter || myLoadToken !== activeLoadToken) return;
+  const workerReady = await ensureWorker(modelAssets, voiceData, effectiveVoiceId, language, isCurrent);
+  if (!workerReady || !isCurrent()) return;
 
   if (!stretchProcessor) {
+    // The vendored module resolves its embedded WASM relative to public/lib/.
     const ssModule = await import(browser.runtime.getURL('lib/signalsmith-stretch/SignalsmithStretchModule.mjs'));
-    SignalsmithStretchModule = ssModule.default;
-    stretchProcessor = await createStretchProcessor(SignalsmithStretchModule, SAMPLE_RATE, 1);
+    if (!isCurrent()) return;
+    const processor = await createStretchProcessor(ssModule.default, SAMPLE_RATE, 1);
+    if (!isCurrent()) return;
+    stretchProcessor = processor;
     logToSW('[Offscreen] StretchProcessor initialized (direct WASM)');
   }
-  if (myInternalGen !== internalGenCounter || myLoadToken !== activeLoadToken) return;
 
   if (isNewGeneration) {
     nextStartTime = ctx.currentTime;
@@ -639,10 +694,11 @@ async function handlePlayParagraph(msg) {
   sendToServiceWorker({ type: 'tts-word', genId, detail: { paragraphIndex, wordIndex: null, word: '' } }, owner);
   const finished = new Promise(resolve => { paragraphDoneResolve = resolve; });
   startScheduler();
+  dispatched = { worker, genId: myInternalGen, cancelTimer: null, waiter: null };
   worker.postMessage({ type: 'generate', genId: myInternalGen, text, voiceId: effectiveVoiceId });
   sendToServiceWorker({ type: 'tts-processed-text', detail: { paragraphIndex, text } }, owner);
   await finished;
-  if (myInternalGen !== internalGenCounter || myLoadToken !== activeLoadToken) return;
+  if (!isCurrent()) return;
 
   // Report the paragraph's audio length at 1x so the page can calibrate its
   // remaining-time estimate.
@@ -650,27 +706,18 @@ async function handlePlayParagraph(msg) {
   logToSW(`[Offscreen] Paragraph ${paragraphIndex} complete`);
 }
 
-async function ensureWorker(modelAssets, voiceData, voiceId, language, requestInternalGen, loadToken) {
-  const isCurrent = () => requestInternalGen === internalGenCounter && loadToken === activeLoadToken;
-
-  if (!isCurrent()) return false;
-
+async function ensureWorker(modelAssets, voiceData, voiceId, language, isCurrent) {
   const mustLoadModel = !worker || currentLoadedLanguage !== language;
 
   if (mustLoadModel) {
     if (!modelAssets) throw new Error(`Missing model assets for language ${language}`);
     const { modelData, tokenizerData, configData } = modelAssets;
-    if (!isCurrent()) return false;
-    if (worker) {
-      rejectWorkerRequests(worker, new Error('TTS worker replaced'));
-      worker.terminate();
-      worker = null;
-    }
-    currentLoadedVoiceId = null;
-    currentLoadedLanguage = null;
+    retireWorker(new Error('TTS worker replaced'));
     const workerInstance = new Worker(browser.runtime.getURL('tts-worker.js'));
     worker = workerInstance;
-    workerInstance.onmessage = (e) => handleWorkerMessage(e.data);
+    workerInstance.onmessage = (e) => {
+      if (workerInstance === worker) handleWorkerMessage(e.data);
+    };
     workerInstance.onerror = (e) => {
       const location = e.filename ? ` at ${e.filename}:${e.lineno}` : '';
       handleWorkerFailure(workerInstance, `${e.message || 'unknown worker error'}${location}`);
@@ -678,20 +725,19 @@ async function ensureWorker(modelAssets, voiceData, voiceId, language, requestIn
     const wasmJsUrl = browser.runtime.getURL('wasm/pocket_tts.js');
     const timestamps = /^timestamp_heads:\s*\[/m.test(buildLanguageConfigYaml(language));
     if (!timestamps) logToSW(`[Offscreen] ${language} has no calibrated timestamp heads; playing without word highlights`);
-    const workerForLoad = workerInstance;
-    await requestFromWorker(workerForLoad, {
+    await requestFromWorker(workerInstance, {
       type: 'load-model', modelData, tokenizerData, configData, wasmJsUrl, language, timestamps,
     }, { transfer: [modelData, tokenizerData, configData] });
-    if (!isCurrent() || workerForLoad !== worker) return false;
+    if (!isCurrent() || workerInstance !== worker) return false;
     currentLoadedLanguage = language;
   }
-
-  if (!isCurrent()) return false;
 
   if (currentLoadedVoiceId !== voiceId) {
     if (!voiceData) throw new Error(`Missing voice data for ${language}:${voiceId}`);
     const workerForVoice = worker;
     if (!workerForVoice) throw new Error('Worker missing while loading voice');
+    // WASM replaces its single voice even if we later discard this reply.
+    currentLoadedVoiceId = null;
     await requestFromWorker(workerForVoice, { type: 'load-voice', voiceId, voiceData, language });
     if (!isCurrent() || workerForVoice !== worker) return false;
     currentLoadedVoiceId = voiceId;
@@ -732,7 +778,17 @@ function settleWorkerRequest(msg) {
   return true;
 }
 
+function releaseWorkerDispatch(workerInstance, error) {
+  if (dispatched?.worker !== workerInstance) return;
+  const { cancelTimer, waiter } = dispatched;
+  dispatched = null;
+  clearTimeout(cancelTimer);
+  if (error) waiter?.reject(error);
+  else waiter?.resolve();
+}
+
 function rejectWorkerRequests(workerInstance, error) {
+  releaseWorkerDispatch(workerInstance, error);
   for (const [requestId, request] of pendingWorkerRequests) {
     if (request.worker !== workerInstance) continue;
     pendingWorkerRequests.delete(requestId);
@@ -741,22 +797,27 @@ function rejectWorkerRequests(workerInstance, error) {
   }
 }
 
-function handleWorkerFailure(workerInstance, message) {
-  const error = new Error(`TTS worker failed: ${message}`);
-  logToSW(`[Offscreen] WORKER FAILURE: ${message}`);
-  rejectWorkerRequests(workerInstance, error);
-  try { workerInstance.terminate(); } catch (_) {}
-  if (workerInstance !== worker) return;
+function retireWorker(error) {
+  if (!worker) return;
+  rejectWorkerRequests(worker, error);
+  worker.terminate();
   worker = null;
   currentLoadedVoiceId = null;
   currentLoadedLanguage = null;
+}
+
+function handleWorkerFailure(workerInstance, message) {
+  if (workerInstance !== worker) return;
+  const error = new Error(`TTS worker failed: ${message}`);
+  logToSW(`[Offscreen] WORKER FAILURE: ${message}`);
+  retireWorker(error);
   // A generation has no pending request to reject, so surface it directly.
   if (paragraphDoneResolve) {
     const owner = playbackOwner;
     cancelPlayback();
     if (owner) {
       sendToServiceWorker({
-        type: 'tts-paragraph-done', genId: currentGenId, error: error.message, fatal: true,
+        type: 'tts-paragraph-done', error: error.message, fatal: true,
       }, owner);
     }
   }
@@ -770,33 +831,32 @@ function handleWorkerMessage(msg) {
   }
   // Load replies carry the request ID they answer; generation messages do not.
   if (msg.requestId !== undefined && settleWorkerRequest(msg)) return;
+  // A superseded generation still owns the dispatch slot until cleanup.
+  if (!dispatched || msg.genId !== dispatched.genId) return;
+  if (msg.type === 'done' || msg.type === 'cancelled' || msg.type === 'error') {
+    releaseWorkerDispatch(worker);
+  }
+  if (msg.genId !== internalGenCounter) return;
   switch (msg.type) {
     case 'words': {
-      if (msg.genId !== internalGenCounter) return;
       wordTimeline?.addEvents(msg.events);
       break;
     }
     case 'chunk': {
-      if (msg.genId !== internalGenCounter) return;
       enqueueChunk(msg.data, msg.genId);
       checkBackpressure();
       break;
     }
     case 'done': {
       logToSW(`[Offscreen] Worker done for genId: ${msg.genId} (internal=${internalGenCounter})`);
-      if (msg.genId !== internalGenCounter) return;
       generationDone = true;
       drainQueue();
       break;
     }
     case 'error': {
-      if (msg.genId === undefined || msg.genId !== internalGenCounter) return;
       console.error('[Pocket Speechify] Worker error:', msg.error);
-      internalGenCounter++;
-      cancelGeneration(internalGenCounter - 1);
-      sendToServiceWorker({
-        type: 'tts-paragraph-done', genId: currentGenId, error: msg.error,
-      });
+      cancelGeneration();
+      sendToServiceWorker({ type: 'tts-paragraph-done', error: msg.error });
       break;
     }
   }
@@ -812,9 +872,10 @@ function handlePause() {
 function handleResume() {
   paused = false;
   updateKeepAwake();
-  const ctx = getAudioContext();
-  ctx.resume();
   startScheduler();
+  // Rapid pauses can cancel every 25 ms tick. Queue ready audio before the clock advances.
+  drainQueue();
+  getAudioContext().resume();
 }
 
 function handleSetSpeed(newSpeed) {

@@ -28,6 +28,7 @@ function wordOffsetForSentence(paragraphs, pIdx, sIdx) {
 }
 
 function getPlayableContentStatus(contentSource, articleDetection) {
+	if (contentSource.site === "pdf") return contentSource.metadata.hasPlayableContent;
 	return Boolean(
 		contentSource.metadata?.hasPlayableContent ||
 			articleDetection.isReadableArticle ||
@@ -68,6 +69,7 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 		// Sources backed by a page API (Google Docs) load their text asynchronously.
 		await contentSource.ready;
 		const paragraphs = contentSource.getParagraphs();
+		const initialPdfParagraph = contentSource.site === "pdf" ? paragraphs[0] : null;
 		function articleSample() {
 			let text = "";
 			for (const paragraph of paragraphs) {
@@ -82,6 +84,7 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 		const unsavedLanguages = new Set();
 		let profileWrites = Promise.resolve();
 		let operationRevision = 0;
+		let articleRevision = 0;
 		let manualLanguage = false;
 		async function profileRequest(type, language, patch) {
 			const result = await chrome.runtime.sendMessage({ type, language, ...(patch ? { patch } : {}) });
@@ -169,11 +172,8 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 		const tts = new RemoteTTS();
 		tts.setLanguage(state.get().selectedModelId);
 		tts.setVoice(state.get().voiceId);
-		let activePlaybackPlan = createPlaybackPlan({
-			paragraphs,
-			playbackMode: contentSource.metadata?.playbackMode,
-		});
-		let currentTTSParagraphIndex = activePlaybackPlan.ttsStartParagraph;
+		let activePlaybackPlan = null;
+		let currentTTSParagraphIndex = null;
 
 		function currentPlaybackMode() {
 			return contentSource.metadata?.playbackMode || "continuous";
@@ -190,6 +190,8 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 		let lastWord = null;
 
 		function resetPlaybackState() {
+			activePlaybackPlan = null;
+			currentTTSParagraphIndex = null;
 			resumeFrom = null;
 			lastWord = null;
 			state.dispatch({
@@ -325,7 +327,7 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 			}
 		});
 
-		function startPlayback(fromParagraph, fromWord = 0) {
+		function startPlayback(fromParagraph, fromWord, intentId) {
 			resumeFrom = null;
 			activePlaybackPlan = createPlaybackPlan({
 				paragraphs,
@@ -352,18 +354,21 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 				state.get().speed,
 				state.get().selectedModelId,
 				state.get().volume,
+				intentId,
 			);
 		}
 
 		// Move to a sentence. Keeps playing if playing; otherwise remembers the
 		// position so resume() restarts from it.
 		function seekTo(paragraphIndex, sentenceIndex) {
+			operationRevision++;
+			const { playback } = state.get();
+			const intentId = playback === "playing" ? tts.registerPlay() : null;
 			const fromWord = wordOffsetForSentence(
 				paragraphs,
 				paragraphIndex,
 				sentenceIndex,
 			);
-			const { playback } = state.get();
 			tts.stop();
 			state.dispatch({
 				currentParagraphIndex: paragraphIndex,
@@ -371,7 +376,7 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 				currentWordIndex: fromWord,
 			});
 			if (playback === "playing") {
-				startPlayback(paragraphIndex, fromWord);
+				startPlayback(paragraphIndex, fromWord, intentId);
 			} else {
 				activePlaybackPlan = createPlaybackPlan({ paragraphs, fromParagraph: paragraphIndex, playbackMode: currentPlaybackMode() });
 				currentTTSParagraphIndex = activePlaybackPlan.ttsStartParagraph;
@@ -384,15 +389,20 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 		const actions = {
 			async play(fromParagraph) {
 				if (state.get().speechSettingsLoading) return;
+				const revision = ++operationRevision;
+				const intentId = tts.registerPlay();
 				const target = fromParagraph === undefined ? null : paragraphs[fromParagraph];
 				await contentSource.refresh();
-				const revision = ++operationRevision;
-				const resolution = manualLanguage ? null : await resolvePageLanguage(new URL(location.href), document, articleSample());
 				if (revision !== operationRevision) return;
+				// Refresh can publish the snapshot we're about to detect.
+				const snapshot = articleRevision;
+				const resolution = manualLanguage ? null : await resolvePageLanguage(new URL(location.href), document, articleSample());
+				if (revision !== operationRevision || snapshot !== articleRevision) return;
 				const language = resolution?.activeLanguage || state.get().activeLanguage;
 				const profile = await loadProfile(language);
+				if (revision !== operationRevision || snapshot !== articleRevision) return;
 				await loadVolume();
-				if (revision !== operationRevision) return;
+				if (revision !== operationRevision || snapshot !== articleRevision) return;
 				state.dispatch({ ...resolution, ...profileState(profile), preferencesError: unsavedLanguages.has(language) });
 				fromParagraph = target
 					? findParagraphIndex(paragraphs, target)
@@ -409,17 +419,19 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 				log.debug(
 					`play(fromParagraph=${fromParagraph}), speed=${state.get().speed}`,
 				);
-				startPlayback(fromParagraph);
+				startPlayback(fromParagraph, 0, intentId);
 			},
 			pause() {
 				log.debug("pause");
+				operationRevision++;
 				state.dispatch({ playback: "paused" });
 				tts.pause();
 			},
 			resume() {
 				log.debug("resume");
+				operationRevision++;
 				if (resumeFrom) {
-					startPlayback(resumeFrom.paragraphIndex, resumeFrom.fromWord);
+					startPlayback(resumeFrom.paragraphIndex, resumeFrom.fromWord, tts.registerPlay());
 					return;
 				}
 				tts.resume();
@@ -611,9 +623,27 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 			shouldAutoShow(contentSource, articleDetection, siteVisibility),
 		);
 
-		contentSource.subscribe(() => {
+		async function refreshPdfProfile() {
+			const revision = operationRevision;
+			const resolution = await resolvePageLanguage(location.href, document, articleSample());
+			if (revision !== operationRevision) return;
+			const profile = await loadProfile(resolution.activeLanguage);
+			if (revision !== operationRevision) return;
+			state.dispatch({ ...resolution, ...profileState(profile), preferencesError: unsavedLanguages.has(resolution.activeLanguage) });
+		}
+
+		function contentChanged() {
 			// An in-flight text detector describes the previous article snapshot.
-			if (!state.get().speechSettingsLoading) operationRevision++;
+			articleRevision++;
+			if (contentSource.site === "pdf") {
+				if (!paragraphs.length) {
+					actions.stop();
+					manualLanguage = false;
+					state.dispatch({ ttsHistory: [] });
+				} else if (!manualLanguage) {
+					void refreshPdfProfile();
+				}
+			}
 			const nextArticleDetection = detectReadableArticle(document, paragraphs);
 			const nextHasPlayableContent = getPlayableContentStatus(
 				contentSource,
@@ -631,7 +661,9 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 				// Keep the snapshot through insertions, but never speak edited,
 				// removed or reordered queued text against the new DOM.
 				if (remaining.some((index, i) => index === null || (i > 0 && index <= remaining[i - 1]))) {
-					actions.stop();
+					// Retire the old queue without cancelling a Play that requested this refresh.
+					tts.stop();
+					resetPlaybackState();
 				} else {
 					if (resumeFrom) resumeFrom.paragraphIndex = remaining[0];
 					state.dispatch({ currentParagraphIndex: remaining[0] });
@@ -649,7 +681,10 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 				const container = shadow.querySelector(".pill-container");
 				if (container) container.style.display = "";
 			}
-		});
+		}
+		contentSource.subscribe(contentChanged);
+		// The viewer can replace the file while initial settings or the pill are loading.
+		if (contentSource.site === "pdf" && paragraphs[0] !== initialPdfParagraph) contentChanged();
 
 		onInvalidated(() => {
 			console.log("[Pocket Speechify] Content cleanup triggered");

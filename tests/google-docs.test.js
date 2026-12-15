@@ -51,6 +51,26 @@ describe("Google Docs content source", () => {
 		expect(findParagraphIndex(paragraphs, repeated)).toBe(3);
 		source.destroy();
 	});
+
+	it("does not roll back text or the cursor when an earlier Play refresh finishes last", async () => {
+		let finish;
+		const requestDocument = vi.fn()
+			.mockResolvedValueOnce({ text: "Initial text." })
+			.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+			.mockResolvedValueOnce({ text: "First.\nRead from here.", selection: [{ start: 10 }] });
+		const source = createGoogleDocsContentSource(document, null, { requestDocument });
+		await source.ready;
+		const changed = vi.fn();
+		source.subscribe(changed);
+		const earlier = source.refresh();
+		await source.refresh();
+		finish({ text: "Old version.", selection: [{ start: 0 }] });
+		await earlier;
+		expect(source.getParagraphs().map(p => p.text)).toEqual(["First.", "Read from here."]);
+		expect(source.getStartParagraph()).toBe(1);
+		expect(changed).toHaveBeenCalledOnce();
+		source.destroy();
+	});
 });
 
 describe("createGoogleDocsGeometry", () => {

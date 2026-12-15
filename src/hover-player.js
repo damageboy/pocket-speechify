@@ -78,6 +78,12 @@ export function initHoverPlayer(shadow, state, paragraphs, actions, paragraphAt 
 	const boundElements = new WeakSet();
 
 	function bindParagraphs() {
+		if (!paragraphs.length) {
+			currentParagraph = null;
+			isOverButton = false;
+			hideImmediate();
+			return;
+		}
 		if (paragraphAt) return;
 		paragraphs.forEach((para) => {
 			const el = para.element;

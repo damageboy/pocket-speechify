@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 beforeEach(() => vi.resetModules());
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -92,13 +93,34 @@ it('frees the stream on inference errors', async () => {
   expect(stream.free).toHaveBeenCalledOnce();
 });
 
-it('frees a cancelled stream without emitting completion', async () => {
+it.each(['cancel', 'resume-generation'])('wakes a backpressured stream immediately on %s', async type => {
+  vi.useFakeTimers();
   const { messages, stream } = await streamingWorker();
-  stream.next_batch.mockReset().mockImplementation(() => ({ audio: new Float32Array([0.25]), events: [] }));
+  stream.next_batch.mockReset();
+  for (let i = 0; i < 7; i++) stream.next_batch.mockReturnValueOnce({ audio: new Float32Array([0.25]), events: [] });
+  const post = vi.spyOn(self, 'postMessage');
   const generating = self.onmessage({ data: { type: 'generate', genId: 1, text: 'Hi' } });
-  await self.onmessage({ data: { type: 'cancel', genId: 1 } });
-  await generating;
   expect(messages.filter(m => m.type === 'chunk')).toHaveLength(6);
-  expect(messages.some(m => m.type === 'done')).toBe(false);
+  await self.onmessage({ data: { type: 'pause-generation' } });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(stream.next_batch).toHaveBeenCalledTimes(6);
+  await self.onmessage({ data: { type, genId: 1 } });
+  await generating;
+  expect(messages.filter(m => ['done', 'cancelled', 'error'].includes(m.type))).toEqual([
+    { type: type === 'cancel' ? 'cancelled' : 'done', genId: 1 },
+  ]);
+  expect(stream.next_batch).toHaveBeenCalledTimes(type === 'cancel' ? 6 : 8);
   expect(stream.free).toHaveBeenCalledOnce();
+  expect(stream.free.mock.invocationCallOrder[0]).toBeLessThan(post.mock.invocationCallOrder.at(-1));
+});
+
+it('settles pre-cancelled and uninitialized starts without opening a stream', async () => {
+  const messages = [];
+  vi.stubGlobal('self', { postMessage: message => messages.push(message) });
+  await import('../public/tts-worker.js');
+  await self.onmessage({ data: { type: 'cancel', genId: 1 } });
+  for (const genId of [1, 2]) await self.onmessage({ data: { type: 'generate', genId, text: 'Hi' } });
+  expect(messages.filter(m => m.type !== 'diag')).toEqual([
+    { type: 'cancelled', genId: 1 }, { type: 'error', genId: 2, error: expect.stringContaining('Model not ready') },
+  ]);
 });
