@@ -28,16 +28,15 @@ const { numeric: version, full: versionName } = computeVersion();
 
 export default defineConfig({
   srcDir: '.',
+  hooks: { 'build:before': () => { execSync('bash scripts/vendor-pdfjs.sh', { stdio: 'inherit' }); } },
   manifest: {
     name: 'Pocket Speechify',
     version,
     version_name: versionName,
     description: 'Text-to-speech with a floating pill player',
-    permissions: ['offscreen', 'storage', 'power'],
-    // Exposes Google Docs tab URLs so the service worker can tell a fragment
-    // change (cursor entering a heading) from a navigation. The <all_urls>
-    // content script already implies this access, so no new install warning.
-    host_permissions: ['https://docs.google.com/*'],
+    minimum_chrome_version: '128', // DNR response header matching
+    permissions: ['offscreen', 'storage', 'power', 'declarativeNetRequestWithHostAccess'],
+    host_permissions: ['http://*/*', 'https://*/*'],
     icons: {
       16: 'assets/icons/icon16.png',
       32: 'assets/icons/icon32.png',
@@ -56,6 +55,7 @@ export default defineConfig({
       extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
     },
     web_accessible_resources: [
+      { resources: ['pdfjs/web/viewer.html'], matches: ['http://*/*', 'https://*/*'] },
       {
         resources: ['assets/*', 'css/*'],
         matches: ['<all_urls>'],

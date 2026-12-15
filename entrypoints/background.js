@@ -1,9 +1,11 @@
 import { loadTextRules } from '../src/text-rules.js';
+import { registerPdfRedirect } from '../src/pdf-redirect.js';
 import { createSpeechProfileStore, normalizeVolumeSettings, VOLUME_SETTINGS_KEY } from '../src/speech-preferences.js';
 
 const RELOAD_TAB_KEY = 'pocket-speechify-reload-tab';
 
 export default defineBackground(() => {
+  chrome.runtime.onInstalled?.addListener(() => registerPdfRedirect().catch(console.error));
   const profiles = createSpeechProfileStore(chrome.storage.local);
   let volumeSettingsQueue = Promise.resolve();
   let siteVisibilityQueue = Promise.resolve();
