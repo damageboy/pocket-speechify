@@ -5,7 +5,10 @@ export default defineUnlistedScript(() => {
   if (window !== window.top) return;
   const raw = location.search.startsWith('?DNR:') ? location.search.slice(5) : new URLSearchParams(location.search).get('source');
   const url = URL.parse(raw);
-  if (!url || !['http:', 'https:'].includes(url.protocol)) return;
+  if (!url) return;
+  if (location.pathname === '/pdfjs/web/local.html') {
+    if (url.protocol !== 'file:' || url.host || !/\.pdf$/i.test(url.pathname)) return;
+  } else if (!['http:', 'https:'].includes(url.protocol)) return;
   // Keep embedded '&' and percent escapes out of PDF.js's own query parser.
   history.replaceState(null, '', `?source=${encodeURIComponent(url.href)}${location.hash}`);
   document.addEventListener('webviewerloaded', async () => {

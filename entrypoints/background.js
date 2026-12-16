@@ -1,5 +1,5 @@
 import { loadTextRules } from '../src/text-rules.js';
-import { registerPdfRedirect } from '../src/pdf-redirect.js';
+import { localPdfSettings, registerPdfRedirect } from '../src/pdf-redirect.js';
 import { createSpeechProfileStore, normalizeVolumeSettings, VOLUME_SETTINGS_KEY } from '../src/speech-preferences.js';
 
 const RELOAD_TAB_KEY = 'pocket-speechify-reload-tab';
@@ -79,6 +79,13 @@ export default defineBackground(() => {
 
     // --- Messages FROM content scripts (have sender.tab) ---
     if (sender.tab) {
+      if (msg.type === 'local-pdf-settings' || msg.type === 'open-file-permissions') {
+        const result = msg.type === 'local-pdf-settings'
+          ? localPdfSettings(msg.enabled)
+          : chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` }).then(() => ({ ok: true }));
+        result.then(sendResponse, error => sendResponse({ error: String(error) }));
+        return true;
+      }
       if (msg.type === 'extension-reload') {
         console.log('[Pocket Speechify] Extension reload request triggered');
         pendingPageReload.then(async () => {

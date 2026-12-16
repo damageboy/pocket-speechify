@@ -20,6 +20,7 @@ import {
 	avatarColor,
 } from "./voices.js";
 import { languageFlag } from "./languages.js";
+import { renderLocalPdfSettings } from "./local-pdf-settings.js";
 import { renderTextRulesSettings } from "./text-rules-settings.js";
 
 function formatDuration(remainingSec) {
@@ -516,6 +517,7 @@ export async function initPillPlayer(
 				row.appendChild(labelRow);
 				row.appendChild(slider);
 				contentBody.appendChild(row);
+				renderLocalPdfSettings(contentBody);
 			} else if (active === "Text rules") {
 				if (!textRulesPane) {
 					textRulesPane = document.createElement("div");

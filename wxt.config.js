@@ -36,7 +36,7 @@ export default defineConfig({
     description: 'Text-to-speech with a floating pill player',
     minimum_chrome_version: '128', // DNR response header matching
     permissions: ['offscreen', 'storage', 'power', 'declarativeNetRequestWithHostAccess'],
-    host_permissions: ['http://*/*', 'https://*/*'],
+    host_permissions: ['http://*/*', 'https://*/*', 'file:///*'],
     icons: {
       16: 'assets/icons/icon16.png',
       32: 'assets/icons/icon32.png',
@@ -56,6 +56,7 @@ export default defineConfig({
     },
     web_accessible_resources: [
       { resources: ['pdfjs/web/viewer.html'], matches: ['http://*/*', 'https://*/*'] },
+      { resources: ['pdfjs/web/local.html'], matches: ['file:///*'] },
       {
         resources: ['assets/*', 'css/*'],
         matches: ['<all_urls>'],

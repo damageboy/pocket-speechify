@@ -26,6 +26,37 @@ beforeEach(async () => {
   chrome.storage.local.get.mockClear();
 });
 
+it('persists local PDF interception independently of web PDF rules and file access', async () => {
+  const rules = new Map([[1, { id: 1 }]]);
+  chrome.declarativeNetRequest = {
+    getDynamicRules: async () => [...rules.values()],
+    updateDynamicRules: async ({ removeRuleIds, addRules }) => {
+      for (const id of removeRuleIds) rules.delete(id);
+      for (const rule of addRules) rules.set(rule.id, rule);
+    },
+  };
+  chrome.runtime.getURL = path => `chrome-extension://test/${path}`;
+  chrome.extension = { isAllowedFileSchemeAccess: async () => false };
+  const settings = enabled => new Promise(resolve => {
+    expect(receive({ type: 'local-pdf-settings', enabled }, { tab: { id: 1 } }, resolve)).toBe(true);
+  });
+  expect(await settings()).toEqual({ enabled: false, fileAccess: false });
+  expect(await settings(true)).toEqual({ enabled: true, fileAccess: false });
+  const [, local] = rules.values();
+  expect(local.condition.resourceTypes).toEqual(['main_frame']);
+  const filter = new RegExp(local.condition.regexFilter, 'i');
+  expect('file:///My%20Files/A&B.PDF#page=2').toMatch(filter);
+  expect('file:///a.pdf.txt').not.toMatch(filter);
+  expect('file:///a.txt?b.pdf').not.toMatch(filter);
+  expect('https://example.org/a.pdf').not.toMatch(filter);
+  expect(local.action.redirect.regexSubstitution).toBe('chrome-extension://test/pdfjs/web/local.html?DNR:\\0');
+  background.main();
+  chrome.extension.isAllowedFileSchemeAccess = async () => true;
+  expect(await settings()).toEqual({ enabled: true, fileAccess: true });
+  await settings(false);
+  expect([...rules.keys()]).toEqual([1]);
+});
+
 it('applies offscreen system wake-lock changes even after a service-worker restart', () => {
   let level = null;
   chrome.power = {

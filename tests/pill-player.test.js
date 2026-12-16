@@ -151,12 +151,27 @@ describe("initPillPlayer", () => {
 		}
 	});
 
+	it("shows file access instructions only when the local PDF override needs permission", async () => {
+		const { shadow } = await renderPill();
+		chrome.runtime.sendMessage.mockResolvedValueOnce({ enabled: false, fileAccess: false })
+			.mockResolvedValueOnce({ enabled: true, fileAccess: false });
+		shadow.querySelector('[aria-label="Settings"]').click();
+		const toggle = shadow.querySelector('[role="switch"]');
+		await vi.waitFor(() => expect(toggle.disabled).toBe(false));
+		expect(toggle.checked).toBe(false);
+		expect(shadow.textContent).not.toContain('Allow access to file URLs');
+		toggle.click();
+		await vi.waitFor(() => expect(shadow.textContent).toContain('Allow access to file URLs'));
+		expect(chrome.runtime.sendMessage).toHaveBeenLastCalledWith({ type: 'local-pdf-settings', enabled: true });
+	});
+
 	it.each(['Debug', 'shortcut closed', 'shortcut open'])("reloads the extension through %s without toggling settings", async (trigger) => {
 		const { shadow } = await renderPill();
 		const settings = shadow.querySelector('[aria-label="Settings"]');
 		if (trigger !== 'shortcut closed') settings.click();
 		const dialog = shadow.querySelector('.settings-dialog');
-		expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
+		expect(chrome.runtime.sendMessage).not.toHaveBeenCalledWith({ type: 'extension-reload' });
+		chrome.runtime.sendMessage.mockClear();
 		if (trigger === 'Debug') {
 			[...shadow.querySelectorAll('.settings-nav-item')].find(button => button.textContent === 'Debug').click();
 			const reload = [...shadow.querySelectorAll('button')].find(button => button.textContent === 'Reload Extension');
