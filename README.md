@@ -150,11 +150,11 @@ All 27 models in the Pocket TTS 4.0.1 catalog have timestamp heads, including th
 
 ### Pre-commit hooks
 
-The repo uses pre-commit hooks that verify the extension build on every commit:
+Run these commands once per clone to install [prek](https://prek.j178.dev/) and enable the pre-commit checks (including build verification) and commit message check:
 
 ```bash
-pip install pre-commit
-pre-commit install
+brew install prek
+prek install
 ```
 
 ### Build scripts
