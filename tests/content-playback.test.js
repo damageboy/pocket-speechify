@@ -210,6 +210,16 @@ it('keeps live volume after a failed save and recovers on the next edit', async 
   expect(ui.state.get().volume).toBe(0.29);
 });
 
+it('detects the language of the selected tweet without sampling other posts', async () => {
+  await loadPage('https://x.com/home');
+  document.body.innerHTML = `<article><a href="/a/status/1">Today</a><div dir="auto" lang="es">Buenos días.</div></article>
+    <article><a href="/b/status/2">Today</a><div dir="auto" lang="en">Hello.\nAnother line.</div></article>`;
+  await refresh();
+  await ui.actions.play(2);
+  const detection = chrome.runtime.sendMessage.mock.calls.map(([msg]) => msg).findLast(msg => msg.type === 'speech-detect-language');
+  expect(detection.text.trim()).toBe('Hello.\nAnother line.');
+});
+
 it('does not let an explicit default voice click force the language of other pages', async () => {
   ui.state.dispatch({ panelOpen: 'voice' });
   ui.shadow.querySelector('.voice-item.selected').click();

@@ -70,9 +70,13 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 		await contentSource.ready;
 		const paragraphs = contentSource.getParagraphs();
 		const initialPdfParagraph = contentSource.site === "pdf" ? paragraphs[0] : null;
-		function articleSample() {
+		function articleSample(target) {
+			const identity = contentSource.metadata?.playbackMode === "single"
+				? (target ?? paragraphs[contentSource.getStartParagraph?.() ?? 0])?.identity
+				: null;
 			let text = "";
 			for (const paragraph of paragraphs) {
+				if (identity && paragraph.identity !== identity) continue;
 				text += `${paragraph.text}\n`;
 				if (text.length >= 12000) break;
 			}
@@ -396,7 +400,7 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 				if (revision !== operationRevision) return;
 				// Refresh can publish the snapshot we're about to detect.
 				const snapshot = articleRevision;
-				const resolution = manualLanguage ? null : await resolvePageLanguage(new URL(location.href), document, articleSample());
+				const resolution = manualLanguage ? null : await resolvePageLanguage(new URL(location.href), document, articleSample(target));
 				if (revision !== operationRevision || snapshot !== articleRevision) return;
 				const language = resolution?.activeLanguage || state.get().activeLanguage;
 				const profile = await loadProfile(language);
@@ -633,6 +637,8 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 		}
 
 		function contentChanged() {
+			// X clears injected nodes during startup. Restore the existing player when posts arrive.
+			if (contentSource.site === "twitter" && !host.isConnected) document.body.appendChild(host);
 			// An in-flight text detector describes the previous article snapshot.
 			articleRevision++;
 			if (contentSource.site === "pdf") {
@@ -683,6 +689,10 @@ export async function bootPlayer(contentSource, pageUrl, onInvalidated) {
 			}
 		}
 		contentSource.subscribe(contentChanged);
+		if (contentSource.site === "twitter" &&
+			(!host.isConnected || hasPlayableContent !== contentSource.metadata.hasPlayableContent)) {
+			contentChanged();
+		}
 		// The viewer can replace the file while initial settings or the pill are loading.
 		if (contentSource.site === "pdf" && paragraphs[0] !== initialPdfParagraph) contentChanged();
 

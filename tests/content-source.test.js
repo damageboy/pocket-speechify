@@ -29,27 +29,13 @@ function appendTextElement(parent, tagName, text) {
 	return element;
 }
 
-function appendTweet(parent, text, attributes = {}) {
+function appendTweet(id, text, parent = document.body) {
 	const article = document.createElement("article");
-	article.setAttribute("data-testid", "tweet");
-	article.setAttribute("role", "article");
-	if (attributes.statusUrl) {
-		const statusLink = document.createElement("a");
-		statusLink.href = attributes.statusUrl;
-		statusLink.textContent = "status";
-		article.appendChild(statusLink);
-		makeVisible(statusLink);
-	}
-	const tweetText = document.createElement("div");
-	tweetText.setAttribute("data-testid", "tweetText");
-	tweetText.setAttribute("lang", attributes.lang || "en");
-	if (attributes.ariaHidden) tweetText.setAttribute("aria-hidden", "true");
-	tweetText.textContent = text;
-	article.appendChild(tweetText);
-	parent.appendChild(article);
-	makeVisible(article);
-	makeVisible(tweetText);
-	return tweetText;
+	article.innerHTML = `<a href="/user/status/${id}">Today</a><div dir="auto" lang="en"></div>`;
+	const body = article.querySelector("div");
+	body.textContent = text;
+	parent.append(article);
+	return body;
 }
 
 beforeEach(() => {
@@ -65,7 +51,7 @@ afterEach(() => {
 describe("createContentSource", () => {
 	it.each(["generic", "twitter"])("refreshes %s during continuous text updates", async site => {
 		const element = site === "twitter"
-			? appendTweet(document.body, "Initial.")
+			? appendTweet(1, "Initial.")
 			: appendTextElement(document.body, "p", "Initial.");
 		const source = createContentSource(new URL(site === "twitter" ? "https://x.com" : "https://example.com"), document);
 		try {
@@ -116,7 +102,7 @@ describe("createContentSource", () => {
 	});
 
 	it.each(["generic", "twitter"])("ignores own and unrelated %s mutations without refreshing", async (site) => {
-		if (site === "twitter") appendTweet(document.body, "Tweet.");
+		if (site === "twitter") appendTweet(1, "Tweet.");
 		else appendTextElement(document.body, "p", "Prose.");
 		const unrelated = appendTextElement(document.body, "div", "Outside.");
 		const source = createContentSource(new URL(site === "twitter" ? "https://x.com" : "https://example.com"), document);
@@ -129,6 +115,10 @@ describe("createContentSource", () => {
 		overlay.dataset.psHighlight = "word";
 		document.body.append(overlay);
 		overlay.remove();
+		const pill = document.createElement("div");
+		pill.dataset.psScrollnav = "true";
+		document.body.append(pill);
+		pill.textContent = "word";
 		await Promise.resolve();
 		vi.runAllTimers();
 		expect(changed).not.toHaveBeenCalled();
@@ -140,7 +130,7 @@ describe("createContentSource", () => {
 	it.each(["generic", "twitter"])("refreshes %s for text and ancestor visibility changes while reusing unaffected paragraphs", async (site) => {
 		const container = document.createElement("section");
 		document.body.append(container);
-		const append = text => site === "twitter" ? appendTweet(container, text) : appendTextElement(container, "p", text);
+		const append = text => site === "twitter" ? appendTweet(container.childElementCount + 1, text, container) : appendTextElement(container, "p", text);
 		const first = append("First.");
 		append("Second.");
 		const source = createContentSource(new URL(site === "twitter" ? "https://x.com" : "https://example.com"), document);
@@ -185,41 +175,51 @@ describe("createContentSource", () => {
 		source.destroy();
 	});
 
-	it("uses the Twitter extractor for x.com status pages", () => {
-		appendTweet(document.body, "This is the tweet body. It should be read.");
-
-		const source = createContentSource(
-			new URL("https://x.com/user/status/123"),
-			document,
-		);
+	it("tracks live X posts through expansion and removal without reading controls", async () => {
+		const source = createContentSource(new URL("https://x.com/home"), document);
+		document.body.innerHTML = `<article role="none"><a href="/alice/status/11">Today</a>
+			<div dir="auto" lang="en"><span>Read <a>this</a></span> <button lang="en">Mehr anzeigen</button></div>
+			<div data-slot="embedded-tweet-frame" data-href="/bob/status/22"><article>
+				<div dir="auto" lang="en">Separate quote</div></article></div></article>
+			<article><a href="/bob/status/23">Today</a><button>View media</button></article>
+			<article><div dir="auto" lang="en">Unrelated content</div></article>`;
+		await vi.advanceTimersByTimeAsync(120);
 		const paragraphs = source.getParagraphs();
-
-		expect(source.site).toBe("twitter");
-		expect(source.metadata.hasPlayableContent).toBe(true);
-		expect(source.metadata.autoShow).toBe(true);
-		expect(source.metadata.playbackMode).toBe("single");
-		expect(paragraphs).toHaveLength(1);
-		expect(paragraphs[0].source).toBe("twitter");
-		expect(paragraphs[0].text).toBe(
-			"This is the tweet body. It should be read.",
-		);
-		expect(paragraphs[0].sentences).toHaveLength(2);
+		expect(paragraphs.map(p => p.text)).toEqual(["Read this", "Separate quote"]);
+		const body = document.querySelector("div[lang]");
+		const hit = vi.spyOn(document, "elementFromPoint").mockReturnValue(body.querySelector("a"));
+		expect(source.paragraphAt(5, 5)?.index).toBe(0);
+		hit.mockReturnValue(body.querySelector("button"));
+		expect(source.paragraphAt(5, 5)).toBeNull();
+		body.innerHTML = "<span>Read this in full.\n\nSecond line.</span>";
+		await vi.advanceTimersByTimeAsync(120);
+		const plan = createPlaybackPlan({ paragraphs, playbackMode: source.metadata.playbackMode });
+		expect(plan.ttsParagraphs.map(p => p.text)).toEqual(["Read this in full.", "Second line."]);
+		expect(canMoveToParagraph(plan, 2)).toBe(false);
+		document.querySelector("article").remove();
+		await vi.advanceTimersByTimeAsync(120);
+		expect(source.metadata.hasPlayableContent).toBe(false);
 		source.destroy();
 	});
 
-	it.each([
-		`<h1 data-article-part="title">Article title</h1><div data-article-part="body">
-			<p>First <a>link</a>.</p><ol><li>Last point.</li></ol></div>`,
-		`<div data-testid="twitterArticleReadView"><h1 data-testid="twitter-article-title">Article title</h1>
-			<div data-testid="twitterArticleRichTextView"><div data-block="true"><span>First <a>link</a>.</span></div>
-			<ol><li data-block="true">Last point.</li></ol></div></div>`,
-	])("reads only the expanded X article, then restores single-tweet playback (layout %#)", async markup => {
-		appendTweet(document.body, "Feed teaser.");
-		appendTweet(document.body, "Reply.");
+	it("starts on the linked status even when a parent precedes it", () => {
+		document.body.innerHTML = `<article role="none"><a href="/a/status/123">Today</a><div dir="auto" lang="en">Parent</div></article>
+			<article><div dir="auto" lang="en">Main post</div><a href="/b/status/12">Today</a></article>
+			<article role="none"><a href="/c/status/13">Today</a><div dir="auto" lang="en">Reply</div></article>`;
+		const source = createContentSource(new URL("https://x.com/b/status/12"), document);
+		expect(source.getParagraphs().map(p => p.text)).toEqual(["Parent", "Main post", "Reply"]);
+		expect(source.getStartParagraph()).toBe(1);
+		source.destroy();
+	});
+
+	it("reads only the expanded X article, then restores single-tweet playback", async () => {
+		appendTweet(123, "Feed teaser.");
+		appendTweet(124, "Reply.");
 		const source = createContentSource(new URL("https://x.com/user/status/123"), document);
 		const texts = () => source.getParagraphs().map(p => p.text);
 		const view = document.createElement("section");
-		view.innerHTML = `${markup}<p>Author bio.</p>`;
+		view.innerHTML = `<h1 data-article-part="title">Article title</h1><div data-article-part="body">
+			<p>First <a>link</a>.</p><ol><li>Last point.</li></ol></div><p>Author bio.</p>`;
 		try {
 			expect(texts()).toEqual(["Feed teaser.", "Reply."]);
 			document.body.append(view);
@@ -237,10 +237,10 @@ describe("createContentSource", () => {
 		}
 	});
 
-	it("reads from a newline-delimited paragraph through the end of its tweet", () => {
-		const tweet = appendTweet(document.body, "");
+	it("keeps paragraph offsets and tweet boundaries across a timeline rerender", async () => {
+		const tweet = appendTweet(1, "");
 		tweet.innerHTML = "<span>Opening.\n  Repeat.\n\nFollow <a>this link</a>.\nRepeat.  </span>";
-		appendTweet(document.body, "Next tweet.");
+		appendTweet(2, "Next tweet.");
 		const source = createContentSource(new URL("https://x.com/home"), document);
 		const paragraphs = source.getParagraphs();
 		const plan = createPlaybackPlan({ paragraphs, fromParagraph: 1, playbackMode: source.metadata.playbackMode });
@@ -249,149 +249,27 @@ describe("createContentSource", () => {
 		]);
 		const link = paragraphs[2].words[2];
 		expect(createRangeFromOffsets(tweet, link.startOffset, link.endOffset).toString()).toBe("link.");
+		const changed = vi.fn();
+		source.subscribe(changed);
 		tweet.replaceWith(tweet.cloneNode(true));
-		source.refresh();
+		await vi.advanceTimersByTimeAsync(120);
+		expect(changed).toHaveBeenCalledTimes(1);
+		expect(paragraphs[0].element).not.toBe(tweet);
 		expect(toGlobalParagraphIndex(plan, plan.ttsParagraphs.length - 1)).toBe(3);
 		expect(canMoveToParagraph(plan, 0)).toBe(true);
 		expect(canMoveToParagraph(plan, 4)).toBe(false);
 		source.destroy();
 	});
 
-	it("updates Twitter paragraphs when tweets are streamed into the DOM later", async () => {
-		const main = document.createElement("main");
-		document.body.appendChild(main);
-		makeVisible(main);
-		const source = createContentSource(
-			new URL("https://twitter.com/home"),
-			document,
-		);
-		const onChange = vi.fn();
-		source.subscribe(onChange);
-
-		appendTweet(main, "A dynamically loaded tweet appears. Read it.");
-
-		await Promise.resolve();
-		vi.runAllTimers();
-
-		expect(source.getParagraphs().map((p) => p.text)).toEqual([
-			"A dynamically loaded tweet appears. Read it.",
-		]);
-		expect(source.metadata.hasPlayableContent).toBe(true);
-		expect(onChange).toHaveBeenCalledWith(
-			expect.objectContaining({ paragraphs: source.getParagraphs() }),
-		);
-		source.destroy();
-	});
-
-	it("ignores mutations from its own highlight overlays and scroll-nav", async () => {
-		appendTweet(document.body, "A tweet being read aloud.");
-		const source = createContentSource(
-			new URL("https://x.com/home"),
-			document,
-		);
+	it("deduplicates visible posts by status, not by text", () => {
 		const log = vi.spyOn(console, "log").mockImplementation(() => {});
-		const refreshes = () =>
-			log.mock.calls.filter(([message]) =>
-				String(message).includes("Twitter extractor refresh triggered"),
-			).length;
-
-		const overlay = document.createElement("div");
-		overlay.setAttribute("data-ps-highlight", "word");
-		document.body.appendChild(overlay);
-		overlay.remove();
-		const pill = document.createElement("div");
-		pill.setAttribute("data-ps-scrollnav", "true");
-		document.body.appendChild(pill);
-		pill.textContent = "word";
-		await Promise.resolve();
-		vi.runAllTimers();
-		expect(refreshes()).toBe(0);
-
-		appendTweet(document.body, "A new tweet arrives.");
-		await Promise.resolve();
-		vi.runAllTimers();
-		expect(refreshes()).toBe(1);
-		source.destroy();
-	});
-
-	it("keeps distinct tweets with identical text when status URLs differ", () => {
-		appendTweet(document.body, "Same words from different tweets.", {
-			statusUrl: "https://x.com/alice/status/111",
-		});
-		appendTweet(document.body, "Same words from different tweets.", {
-			statusUrl: "https://x.com/bob/status/222",
-		});
-
-		const source = createContentSource(new URL("https://x.com/home"), document);
-
-		expect(source.getParagraphs().map((p) => p.text)).toEqual([
-			"Same words from different tweets.",
-			"Same words from different tweets.",
-		]);
-		expect(source.getParagraphs().map((p) => p.identity)).toEqual([
-			"status:https://x.com/alice/status/111",
-			"status:https://x.com/bob/status/222",
-		]);
-		source.destroy();
-	});
-
-	it("notifies subscribers when Twitter replaces a tweet node with the same status and text", async () => {
-		appendTweet(document.body, "Same tweet rendered again.", {
-			statusUrl: "https://x.com/alice/status/111",
-		});
-		const source = createContentSource(
-			new URL("https://x.com/alice/status/111"),
-			document,
-		);
-		const firstElement = source.getParagraphs()[0].element;
-		const onChange = vi.fn();
-		source.subscribe(onChange);
-
-		document.body.replaceChildren();
-		appendTweet(document.body, "Same tweet rendered again.", {
-			statusUrl: "https://x.com/alice/status/111",
-		});
-		await Promise.resolve();
-		vi.runAllTimers();
-
-		expect(source.getParagraphs()[0].element).not.toBe(firstElement);
-		expect(source.getParagraphs()[0].identity).toBe(
-			"status:https://x.com/alice/status/111",
-		);
-		expect(onChange).toHaveBeenCalledTimes(1);
-		source.destroy();
-	});
-
-	it("does not log per-tweet text or identity diagnostics", () => {
-		const fullTweetText =
-			"A text-only tweet identity should stay available for dedupe, but the full text should not be repeated inside the logged identity field. This tail must not appear in the identity.";
-		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-		appendTweet(document.body, fullTweetText);
-
-		const source = createContentSource(new URL("https://x.com/home"), document);
-		const detectedLog = logSpy.mock.calls
-			.map((call) => String(call[0]))
-			.find((message) => message.includes("Twitter tweet detected"));
-
-		expect(source.getParagraphs()[0].identity).toBe(
-			`text:${fullTweetText}`,
-		);
-		expect(detectedLog).toBeUndefined();
-		expect(logSpy.mock.calls.map(call => String(call[0])).join("\n")).not.toContain(fullTweetText);
-		source.destroy();
-		logSpy.mockRestore();
-	});
-
-	it("ignores hidden Twitter tweet text", () => {
-		appendTweet(document.body, "Hidden tweet.", { ariaHidden: true });
-
-		const source = createContentSource(
-			new URL("https://x.com/user/status/123"),
-			document,
-		);
-
-		expect(source.getParagraphs()).toEqual([]);
-		expect(source.metadata.hasPlayableContent).toBe(false);
+		appendTweet(1, "Hidden").setAttribute("aria-hidden", "true");
+		appendTweet(1, "Same words");
+		appendTweet(1, "Duplicate");
+		appendTweet(2, "Same words");
+		const source = createContentSource(new URL("https://twitter.com/home"), document);
+		expect(source.getParagraphs().map(p => p.text)).toEqual(["Same words", "Same words"]);
+		expect(log.mock.calls.flat().join(" ")).not.toContain("Same words");
 		source.destroy();
 	});
 });

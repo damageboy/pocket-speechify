@@ -73,6 +73,16 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
+it('keeps the player available when X clears the body before rendering posts', async () => {
+  await loadPage('https://x.com/home', '<main></main>');
+  const player = shadow();
+  document.body.innerHTML = `<article><a href="/a/status/1">Today</a><div dir="auto" lang="en">First post</div></article>`;
+  await flush();
+  expect(document.getElementById('pocket-speechify-host')).toBe(player.host);
+  expect(visible()).toBe(true);
+  expect(player.querySelector('[aria-label="Play"]').classList.contains('btn-disabled')).toBe(false);
+});
+
 it('remembers X across reloads, paths and background restarts without hiding sibling domains', async () => {
   expect(visible()).toBe(true);
   expect(stored).toEqual({}); // Detection must not save a manual preference.
